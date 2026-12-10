@@ -4,22 +4,58 @@ namespace qianzou::ui {
 namespace {
 bool coversChinese(const juce::Typeface::Ptr& face) {
     if (!face) return false;
-    // Last-resort fonts can map a whole Unicode block to the same box.
-    if (face->getNominalGlyphForCodepoint(U'聲') == face->getNominalGlyphForCodepoint(U'軌')) return false;
     auto replacement = face->getNominalGlyphForCodepoint(U'\uFFFD');
     auto square = face->getNominalGlyphForCodepoint(U'\u25A1');
+    juce::Path missing;
+    face->getOutlineForGlyph(0, missing);
     for (auto c : traditionalChineseCharacters()) {
         auto glyph = face->getNominalGlyphForCodepoint(c);
         if (glyph.value_or(0) == 0 || glyph == replacement || glyph == square) return false;
+        // CoreText coverage alone doesn't guarantee an outline that JUCE can draw off-screen.
+        juce::Path outline;
+        face->getOutlineForGlyph(static_cast<int>(*glyph), outline);
+        if (outline.getBounds().isEmpty() || outline == missing) return false;
     }
-    return true;
+    auto probeFont = juce::Font(juce::FontOptions(face).withFallbackEnabled(false).withPointHeight(48.f));
+    auto shape = [&](const String& text) {
+        juce::GlyphArrangement run;
+        run.addLineOfText(probeFont, text, 0.f, 0.f);
+        juce::Path path;
+        if (run.getNumGlyphs() != 1) return path;
+        auto glyph = static_cast<juce::uint32>(run.getGlyph(0).getGlyphIndex());
+        if (glyph == 0 || glyph == replacement || glyph == square) return path;
+        run.createPath(path);
+        if (path.getBounds().isEmpty()) return juce::Path{};
+        path.scaleToFit(0.f, 0.f, 1.f, 1.f, true);
+        return path;
+    };
+    auto voice = shape("聲"_js), track = shape("軌"_js);
+    return !voice.isEmpty() && !track.isEmpty() && voice != track;
+}
+
+juce::Typeface::Ptr namedChineseFace(const String& family, int weight) {
+#if JUCE_MAC
+    const auto styles = juce::Font::findAllTypefaceStyles(family);
+    if (styles.isEmpty()) return {};
+    String style = weight == juce::Font::bold ? "Bold" : "Regular";
+    if (weight == juce::Font::bold && !styles.contains(style, true) && styles.contains("Semibold", true))
+        style = "Semibold";
+    auto face = juce::Typeface::createSystemTypefaceFor(juce::Font(juce::FontOptions(family, style, 14.f)));
+    if (!face || !face->getNominalGlyphForCodepoint(U'聲').value_or(0)) return {};
+    // A named JUCE CoreText face carries the requested name. The cascade returns its native
+    // family and style, including a substitution, and keeps the selected font descriptor.
+    return face->createSystemFallback("聲軌"_js, "zh-TW");
+#else
+    return juce::Typeface::createSystemTypefaceFor(juce::Font(juce::FontOptions(family, 14.f, weight)));
+#endif
 }
 
 juce::Typeface::Ptr resolveChineseFace(bool bold) {
 #if JUCE_WINDOWS
     constexpr const char* candidates[] = {"Microsoft JhengHei UI", "Microsoft JhengHei"};
 #elif JUCE_MAC
-    constexpr const char* candidates[] = {"PingFang TC"};
+    constexpr const char* candidates[] = {"PingFang TC", ".PingFang TC", "Heiti TC", "Apple LiSung",
+                                           "LiSong Pro", "Songti TC", "Hiragino Sans", "Arial Unicode MS"};
 #else
     constexpr const char* candidates[] = {"Noto Sans CJK TC", "Noto Sans TC", "Noto Sans CJK JP",
         "Noto Sans CJK SC", "Source Han Sans TW", "WenQuanYi Zen Hei", "Droid Sans Fallback"};
@@ -34,7 +70,7 @@ juce::Typeface::Ptr resolveChineseFace(bool bold) {
     };
     std::optional<juce::Typeface::Ptr> fallback;
     for (auto family : candidates) {
-        auto face = juce::Typeface::createSystemTypefaceFor(juce::Font(juce::FontOptions(family, 14.f, weight)));
+        auto face = namedChineseFace(family, weight);
         if (coversChinese(face)) return face;
         // JUCE's Linux family scan skips .ttc files. Fontconfig can return a face inside one.
         if (!fallback) fallback = systemFallback();

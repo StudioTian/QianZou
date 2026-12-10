@@ -1,4 +1,6 @@
 #include "gui/Workbench.h"
+#include <algorithm>
+#include <array>
 #include <iostream>
 #include <stdexcept>
 
@@ -47,23 +49,61 @@ int localeLayoutTests(const File& fixture) {
                 auto uiFont = font(15, bold);
                 auto face = uiFont.getTypefacePtr();
                 auto weight = bold ? juce::Font::bold : juce::Font::plain;
+                const auto context = juce::SystemStats::getOperatingSystemName() + " zh-Hant " +
+                    (bold ? "bold: " : "regular: ") + (face ? face->getName() + " / " + face->getStyle() : "<none>");
+                std::cout << context << std::endl;
                 expect(face && face == style.getTypefaceForFont(juce::Font(juce::FontOptions(15.f, weight))),
-                       "component labels and drawn captions use the same Chinese face");
+                       context + " component labels and captions must use the same face");
+                uiFont.setFallbackEnabled(false);
                 auto glyphInk = [&](const String& text) {
-                    juce::Image image(juce::Image::ARGB, 40, 40, true, juce::SoftwareImageType{});
-                    juce::Graphics g(image);
-                    g.setColour(juce::Colours::white);
-                    g.setFont(uiFont.withHeight(32.f));
-                    g.drawSingleLineText(text, 2, 33);
-                    juce::BigInteger ink;
-                    for (int y = 0; y < image.getHeight(); ++y)
-                        for (int x = 0; x < image.getWidth(); ++x)
-                            if (image.getPixelAt(x, y).getAlpha() > 96) ink.setBit(y * image.getWidth() + x);
+                    auto nominal = face->getNominalGlyphForCodepoint(text[0]).value_or(0);
+                    juce::GlyphArrangement run;
+                    run.addLineOfText(uiFont.withPointHeight(64.f), text, 0.f, 0.f);
+                    int shaped = run.getNumGlyphs() == 1 ? run.getGlyph(0).getGlyphIndex() : 0;
+                    const auto label = context + " U+" + String::toHexString((int)text[0]) +
+                        " nominal=" + String((int)nominal) + " shaped=" + String(shaped);
+                    std::cout << label << std::endl;
+                    expect(nominal != 0 && shaped != 0, label + " missing glyph");
+                    juce::Path outline, missing;
+                    face->getOutlineForGlyph(0, missing);
+                    face->getOutlineForGlyph(shaped, outline);
+                    expect(!outline.getBounds().isEmpty() && outline != missing, label + " missing outline");
+                    for (auto c : {U'\uFFFD', U'\u25A1'}) {
+                        if (auto substitute = face->getNominalGlyphForCodepoint(c)) {
+                            juce::Path box;
+                            face->getOutlineForGlyph(static_cast<int>(*substitute), box);
+                            expect(nominal != *substitute && outline != box, label + " replacement glyph");
+                        }
+                    }
+                    juce::Path positioned;
+                    run.createPath(positioned);
+                    expect(!positioned.getBounds().isEmpty(), label + " empty shaped run");
+
+                    constexpr int side = 96;
+                    juce::Image image(juce::Image::RGB, side, side, true, juce::SoftwareImageType{});
+                    {
+                        juce::Graphics g(image);
+                        g.fillAll(juce::Colours::white);
+                        g.setColour(juce::Colours::black);
+                        run.draw(g, positioned.getTransformToScaleToFit(4, 4, side - 8, side - 8, true));
+                    }
+                    const juce::Image::BitmapData pixels(image, juce::Image::BitmapData::readOnly);
+                    std::array<juce::uint8, side * side> ink{};
+                    for (int y = 0; y < side; ++y)
+                        for (int x = 0; x < side; ++x)
+                            ink[y * side + x] = 255 - pixels.getPixelColour(x, y).getRed();
+                    expect(std::any_of(ink.begin(), ink.end(), [](auto v) { return v != 0; }),
+                           label + " blank raster");
                     return ink;
                 };
                 auto voice = glyphInk("聲"_js), track = glyphInk("軌"_js);
-                expect(!voice.isZero() && !track.isZero() && voice != track,
-                       "voice and track render distinct Chinese glyphs off-screen");
+                int difference = 0, totalInk = 0;
+                for (size_t i = 0; i < voice.size(); ++i) {
+                    difference += std::abs(voice[i] - track[i]);
+                    totalInk += std::max(voice[i], track[i]);
+                }
+                expect(difference > totalInk / 10, context + " indistinguishable glyphs, ink difference " +
+                       String(difference) + " of " + String(totalInk));
             }
         }
         Rectangle<int> meter(0, 0, 90, 100);
