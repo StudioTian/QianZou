@@ -64,7 +64,7 @@ endif()
 
 add_library(qianzou_gui STATIC src/gui/Workbench.cpp src/gui/XiaoGuoQiChuanJieEditor.cpp src/gui/Actions.cpp src/gui/Editors.cpp src/gui/MusicEditors.cpp src/gui/DengHuaQiEditors.cpp src/gui/TiaoPingQiEditor.cpp src/gui/ProcessingActions.cpp src/gui/HunYinQiPanel.cpp src/gui/HunYinQiPlayer.cpp src/gui/HunYinQiExport.cpp)
 target_link_libraries(qianzou_gui PUBLIC qianzou_core PRIVATE juce::juce_gui_basics juce::juce_audio_devices)
-target_sources(qianzou_gui PRIVATE src/gui/AiPanel.cpp)
+target_sources(qianzou_gui PRIVATE src/gui/AiPanel.cpp src/gui/Fonts.cpp)
 target_include_directories(qianzou_gui PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 juce_add_gui_app(QianZou PRODUCT_NAME QianZou COMPANY_NAME StudioTian BUNDLE_ID org.studiotian.QianZou NEEDS_CURL ${qianzou_curl}

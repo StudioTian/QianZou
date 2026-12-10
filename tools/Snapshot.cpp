@@ -19,6 +19,24 @@ using fixture::require;
 namespace {
 constexpr int width = 1920, height = 1080;
 
+void verifyChineseGlyphs() {
+    for (bool bold : {false, true}) {
+        auto face = font(15, bold).getTypefacePtr();
+        require(face != nullptr, "No typeface available for Traditional Chinese");
+        juce::Path missing;
+        face->getOutlineForGlyph(0, missing);
+        for (auto character : traditionalChineseCharacters()) {
+            auto glyph = face->getNominalGlyphForCodepoint(character).value_or(0);
+            juce::Path outline;
+            face->getOutlineForGlyph(static_cast<int>(glyph), outline);
+            require(glyph != 0 && !outline.isEmpty() && outline != missing,
+                    face->getName() + " has no Traditional Chinese glyph for U+" + String::toHexString((int)character));
+        }
+        std::cout << "zh-Hant " << (bold ? "bold: " : "regular: ") << face->getName() << " ("
+                  << traditionalChineseCharacters().length() << " glyphs verified)\n";
+    }
+}
+
 void verifyKnobLayout(juce::Component &component, std::vector<int> &zaoYinMenDials) {
     if (auto *knob = dynamic_cast<ProposalKnob *>(&component)) {
         auto layout = knob->getLookAndFeel().getSliderLayout(*knob);
@@ -273,12 +291,7 @@ class SnapshotCapture final : private juce::Timer {
                 w.updateSummary();
                 require(w.statusText() == (activeLanguage() == "es" ? "Análisis completado"_js : "分析完成"_js),
                         "Unexpected localised snapshot status: " + w.statusText());
-                if(activeLanguage()=="zh-Hant"){
-                    auto face=font(15).findSuitableFontForText("聲音分類"_js,"zh-Hant").getTypefacePtr();
-                    require(face && face->getName().containsIgnoreCase(cjkFace), "Traditional Chinese snapshot needs " + String(cjkFace));
-                    for(auto character:"聲音分類樂器軌道"_js)
-                        require(face->getNominalGlyphForCodepoint(character).value_or(0)!=0,"Missing Traditional Chinese glyph");
-                }
+                if (activeLanguage() == "zh-Hant") verifyChineseGlyphs();
                 capture(w,output.getChildFile(file));
             }
             setLanguage("en");w.setTheme("Ink");w.updateSummary();

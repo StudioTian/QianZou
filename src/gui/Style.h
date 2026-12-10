@@ -10,30 +10,13 @@ using juce::Justification;
 using juce::Rectangle;
 inline String activeTheme="Ink";
 #if JUCE_WINDOWS
-inline constexpr auto cjkFace = "Microsoft JhengHei UI", monoFace = "Consolas";
+inline constexpr auto monoFace = "Consolas";
 #elif JUCE_MAC
-inline constexpr auto cjkFace = "PingFang TC", monoFace = "Menlo";
+inline constexpr auto monoFace = "Menlo";
 #else
-inline constexpr auto cjkFace = "Noto Sans CJK TC", monoFace = "DejaVu Sans Mono";
+inline constexpr auto monoFace = "DejaVu Sans Mono";
 #endif
-inline juce::Font font(float height, bool bold = false, bool numeric = false) {
-    static auto installed=juce::Font::findAllTypefaceNames();
-    StringArray choices;
-    if(numeric) choices.add(monoFace);
-    if(activeLanguage()=="zh-Hant")choices.add(cjkFace);
-#if JUCE_WINDOWS
-    if(activeTheme=="Air" || activeTheme=="Graphite")choices.add("Segoe UI Variable");
-    choices.add("Segoe UI");choices.add("Segoe UI Variable Text");choices.add("Microsoft JhengHei UI");choices.add("Arial");
-#elif JUCE_MAC
-    choices.add("Helvetica Neue");
-#else
-    choices.add("Noto Sans");choices.add("DejaVu Sans");
-#endif
-    choices.add(juce::Font::getDefaultSansSerifFontName());
-    String primary=choices[0];for(auto& name:choices)if(installed.contains(name,true)){primary=name;break;}
-    juce::Font result(juce::FontOptions(primary,height,bold?juce::Font::bold:juce::Font::plain));
-    result.setPreferredFallbackFamilies(choices);return result;
-}
+juce::Font font(float height, bool bold = false, bool numeric = false);
 inline void caption(Graphics &g, String text, Rectangle<int> box, Colour colour, float size = 13, bool bold = false,
                     int justification = Justification::centredLeft, bool numeric = false, bool verbatim = false) {
     g.setColour(colour);
@@ -42,6 +25,7 @@ inline void caption(Graphics &g, String text, Rectangle<int> box, Colour colour,
 }
 class Style final : public juce::LookAndFeel_V4 {
   public:
+    juce::Typeface::Ptr getTypefaceForFont(const juce::Font&) override;
     Colour bg, panel, raised, line, ink, muted, accent, selection, amber, red;
     bool light = false;
     juce::Slider::SliderLayout getSliderLayout(juce::Slider &s) override {

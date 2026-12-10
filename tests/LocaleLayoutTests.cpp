@@ -42,6 +42,30 @@ int localeLayoutTests(const File& fixture) {
         }
         Style style;
         style.apply("Ink"_js);
+        if (locale == "zh-Hant") {
+            for (bool bold : {false, true}) {
+                auto uiFont = font(15, bold);
+                auto face = uiFont.getTypefacePtr();
+                auto weight = bold ? juce::Font::bold : juce::Font::plain;
+                expect(face && face == style.getTypefaceForFont(juce::Font(juce::FontOptions(15.f, weight))),
+                       "component labels and drawn captions use the same Chinese face");
+                auto glyphInk = [&](const String& text) {
+                    juce::Image image(juce::Image::ARGB, 40, 40, true, juce::SoftwareImageType{});
+                    juce::Graphics g(image);
+                    g.setColour(juce::Colours::white);
+                    g.setFont(uiFont.withHeight(32.f));
+                    g.drawSingleLineText(text, 2, 33);
+                    juce::BigInteger ink;
+                    for (int y = 0; y < image.getHeight(); ++y)
+                        for (int x = 0; x < image.getWidth(); ++x)
+                            if (image.getPixelAt(x, y).getAlpha() > 96) ink.setBit(y * image.getWidth() + x);
+                    return ink;
+                };
+                auto voice = glyphInk("聲"_js), track = glyphInk("軌"_js);
+                expect(!voice.isZero() && !track.isZero() && voice != track,
+                       "voice and track render distinct Chinese glyphs off-screen");
+            }
+        }
         Rectangle<int> meter(0, 0, 90, 100);
         auto input = Inspector::meterHeaderBounds(meter, 0), output = Inspector::meterHeaderBounds(meter, 1);
         expect(!input.intersects(output), "separate input and output meter headings");

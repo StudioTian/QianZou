@@ -4,6 +4,7 @@ namespace qianzou {
 String resolveLanguage(String choice, String systemLanguage);
 void setLanguage(String choice);
 String activeLanguage();
+const String& traditionalChineseCharacters();
 // Called at presentation boundaries. File names, user text, JSON and DAW identifiers stay verbatim.
 String displayText(const String &);
 // Translate the complete template before inserting verbatim {0} ... {9} arguments.

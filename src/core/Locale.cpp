@@ -1,6 +1,7 @@
 #include "Locale.h"
 #include <BinaryData.h>
 #include <regex>
+#include <set>
 namespace qianzou {
 namespace {
 String language = "en";
@@ -27,6 +28,21 @@ void setLanguage(String id) {
     juce::LocalisedStrings::setCurrentMappings(new juce::LocalisedStrings(catalogue(language)));
 }
 String activeLanguage() { return language; }
+const String& traditionalChineseCharacters() {
+    static const String characters = [] {
+        std::set<juce::juce_wchar> unique;
+        for (const auto& label : catalogue("zh-Hant").getMappings().getAllValues())
+            for (auto c : label)
+                if ((c >= 0x3001 && c <= 0x303f) || (c >= 0x3400 && c <= 0x9fff) ||
+                    (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff01 && c <= 0xff60) ||
+                    (c >= 0x20000 && c <= 0x323af))
+                    unique.insert(c);
+        String result;
+        for (auto c : unique) result += String::charToString(c);
+        return result;
+    }();
+    return characters;
+}
 String translatedLabel(const String &locale, const String &key) {
     return locale == "en" ? key : catalogue(locale).translate(key);
 }
