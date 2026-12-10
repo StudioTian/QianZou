@@ -3,7 +3,7 @@ namespace qianzou::ui {
 HunYinQiPlayer::HunYinQiPlayer() = default;
 HunYinQiPlayer::~HunYinQiPlayer() {
     stop();
-    devices.removeAudioCallback(&output);
+    if (devices) devices->removeAudioCallback(&output);
     output.setSource(nullptr);
 }
 void HunYinQiPlayer::update(std::shared_ptr<const HunYinQiSection> section, const HunYinQiDesk &desk, double law,
@@ -39,12 +39,13 @@ void HunYinQiPlayer::update(std::shared_ptr<const HunYinQiSection> section, cons
 juce::Result HunYinQiPlayer::play() {
     if (!next.load())
         return juce::Result::fail("Preparing the mixer");
-    if (!devices.getCurrentAudioDevice()) {
-        auto error = devices.initialiseWithDefaultDevices(0, 2);
+    if (!devices) devices = std::make_unique<juce::AudioDeviceManager>();
+    if (!devices->getCurrentAudioDevice()) {
+        auto error = devices->initialiseWithDefaultDevices(0, 2);
         if (error.isNotEmpty())
             return juce::Result::fail(error);
         output.setSource(this);
-        devices.addAudioCallback(&output);
+        devices->addAudioCallback(&output);
     }
     running = true;
     return juce::Result::ok();

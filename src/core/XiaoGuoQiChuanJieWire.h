@@ -15,7 +15,8 @@ enum Command : int32_t {
     failure,
     audition,
     stop,
-    health
+    health,
+    ready
 };
 constexpr int frames = 256;
 struct Packet {
@@ -45,7 +46,7 @@ inline void send(juce::NamedPipe &pipe, Command cmd, const void *data, size_t si
 inline Packet read(juce::NamedPipe &pipe, int timeout) {
     int32_t h[2]{};
     transfer(pipe, h, sizeof(h), timeout, false);
-    if (h[0] < scan || h[0] > health || h[1] < 0 || h[1] > 32 * 1024 * 1024)
+    if (h[0] < scan || h[0] > ready || h[1] < 0 || h[1] > 32 * 1024 * 1024)
         throw std::runtime_error("Invalid plugin packet");
     Packet m{(Command)h[0], juce::MemoryBlock((size_t)h[1])};
     transfer(pipe, m.bytes.getData(), h[1], timeout, false);

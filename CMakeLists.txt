@@ -111,6 +111,11 @@ target_link_libraries(qianzou_pluginhost PRIVATE juce::juce_audio_devices qianzo
 target_compile_definitions(qianzou_pluginscan PRIVATE QIANZOU_SCAN=1)
 add_dependencies(QianZou qianzou_pluginhost qianzou_pluginscan)
 if(APPLE)
+    enable_language(OBJCXX)
+    foreach(console IN ITEMS qianzou_tests qianzou_snapshot qianzou_pluginscan qianzou_pluginhost)
+        target_sources(${console} PRIVATE src/gui/ConsoleApp_mac.mm)
+        target_link_libraries(${console} PRIVATE "-framework AppKit")
+    endforeach()
     foreach(helper IN ITEMS qianzou_pluginscan qianzou_pluginhost)
         add_custom_command(TARGET QianZou POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:${helper}>" "$<TARGET_FILE_DIR:QianZou>/" VERBATIM)

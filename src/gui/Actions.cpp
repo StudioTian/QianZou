@@ -341,10 +341,10 @@ void Workbench::learnWord(const String &name, const String &kind) {
     prompt->enterModalState(
         true, juce::ModalCallbackFunction::create([self = Safe(this), safePrompt, kind](int choice) {
             if (!self || !safePrompt || choice != 1) return;
-            auto word = safePrompt->getComboBoxComponent("word")->getText().trim().toLowerCase();
+            auto word = safePrompt->getComboBoxComponent("word")->getText().trim();
             if (word.isEmpty()) return;
             auto prefs = self->settings;
-            prefs.aliases[word] = kind;
+            prefs.aliases[normaliseAlias(word)] = kind;
             if (!prefs.save()) {
                 self->message = "Could not save learned word";
                 self->repaint();

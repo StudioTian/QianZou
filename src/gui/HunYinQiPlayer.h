@@ -56,7 +56,7 @@ class HunYinQiPlayer final : private juce::AudioSource {
     double blend = 1, cursor = 0, oldCursor = 0;
     std::atomic<double> clock{0}, requested{-1};
     std::atomic<bool> running{false};
-    juce::AudioDeviceManager devices;
+    std::unique_ptr<juce::AudioDeviceManager> devices;
     juce::AudioSourcePlayer output;
     static constexpr int capacity = 32768;
     juce::AbstractFifo fifo{capacity};

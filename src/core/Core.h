@@ -68,6 +68,7 @@ struct Classification {
     String label() const;
 };
 StringArray tokens(String name);
+String normaliseAlias(const String&);
 Classification classify(const String &, const Aliases & = {});
 String cleanName(const String &);
 String autoName(const String &, const Classification &);

@@ -14,7 +14,7 @@ class OriginalPlayer final : private juce::AudioSource {
     OriginalPlayer() { formats.registerBasicFormats(); }
     ~OriginalPlayer() override {
         stop();
-        devices.removeAudioCallback(&output);
+        if (devices) devices->removeAudioCallback(&output);
         output.setSource(nullptr);
         transport.setSource(nullptr);
         readAhead.stopThread(-1);
@@ -75,12 +75,13 @@ class OriginalPlayer final : private juce::AudioSource {
         }
         if (!source)
             return juce::Result::fail("Select a readable track");
-        if (!devices.getCurrentAudioDevice()) {
-            auto error = devices.initialiseWithDefaultDevices(0, 2);
+        if (!devices) devices = std::make_unique<juce::AudioDeviceManager>();
+        if (!devices->getCurrentAudioDevice()) {
+            auto error = devices->initialiseWithDefaultDevices(0, 2);
             if (error.isNotEmpty())
                 return juce::Result::fail(error);
             output.setSource(this);
-            devices.addAudioCallback(&output);
+            devices->addAudioCallback(&output);
         }
         transport.setPosition(anchor);
         if (auto a = clip.load()) {
@@ -163,7 +164,7 @@ class OriginalPlayer final : private juce::AudioSource {
     juce::TimeSliceThread readAhead{"Original audio read-ahead"};
     juce::AudioTransportSource transport;
     std::unique_ptr<juce::AudioFormatReaderSource> source;
-    juce::AudioDeviceManager devices;
+    std::unique_ptr<juce::AudioDeviceManager> devices;
     juce::AudioSourcePlayer output;
     double anchor = 0;
     std::atomic<float> gain{1};

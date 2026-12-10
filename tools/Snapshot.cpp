@@ -6,6 +6,7 @@
 #endif
 #include "gui/HunYinQiPanel.h"
 #include "gui/Workbench.h"
+#include "gui/ConsoleApp.h"
 #include "gui/AiPanel.h"
 #include "DrumFixture.h"
 #include "SnapshotSession.h"
@@ -80,14 +81,20 @@ class SnapshotCapture final : private juce::Timer {
     int pageIndex = 0;
     std::unique_ptr<HunYinQiPanel> mix;bool capturedMix=false;
     std::vector<int> mainZaoYinMenDials;
-    const double started = juce::Time::getMillisecondCounterHiRes();
+    double lastProgress = juce::Time::getMillisecondCounterHiRes();
     String error;
     bool capturedProgress = false;
 
     void timerCallback() override {
         try {
-            require(juce::Time::getMillisecondCounterHiRes() - started < 120000, "Session analysis timed out");
+            auto previousStage = stage;
+            auto previousPage = pageIndex;
             advance();
+            auto now = juce::Time::getMillisecondCounterHiRes();
+            if (stage != previousStage || pageIndex != previousPage)
+                lastProgress = now;
+            require(now - lastProgress < 120000, "Snapshot stalled in stage " + String(static_cast<int>(stage)) +
+                                                 ", editor " + String(pageIndex));
             if (stage != Stage::done)
                 return;
         } catch (const std::exception &e) {
@@ -577,7 +584,7 @@ class SnapshotCapture final : private juce::Timer {
 };
 
 int run(const String &path) {
-
+    initialiseConsoleApp();
     auto output = File::getCurrentWorkingDirectory().getChildFile(path);
     require(output.createDirectory().wasOk(), "Cannot create " + output.getFullPathName());
     juce::TemporaryFile scratch(output.getChildFile("qianzou-fixture"));
@@ -618,7 +625,11 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     try {
+#if JUCE_WINDOWS
         return qianzou::ui::run(juce::String(argv[1]));
+#else
+        return qianzou::ui::run(juce::String::fromUTF8(argv[1]));
+#endif
     } catch (const std::exception &e) {
         std::cerr << "Snapshot failed: " << e.what() << '\n';
         return 1;

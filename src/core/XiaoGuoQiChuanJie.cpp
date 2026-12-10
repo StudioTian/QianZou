@@ -10,9 +10,22 @@ struct Link {
     explicit Link(String helper) {
         auto exe = File::getSpecialLocation(File::currentExecutableFile).getSiblingFile(
             executableName(helper));
+        if (!exe.existsAsFile())
+            throw std::runtime_error(("Missing plugin helper: " + exe.getFullPathName()).toStdString());
+#if !JUCE_WINDOWS
+        if (access(exe.getFullPathName().toRawUTF8(), X_OK) != 0)
+            throw std::runtime_error(("Plugin helper is not executable: " + exe.getFullPathName()).toStdString());
+#endif
         String name = "QianZou-" + juce::Uuid().toString();
         if (!pipe.createNewPipe(name, true) || !child.start(StringArray{exe.getFullPathName(), name}, 0))
             throw std::runtime_error(("Cannot start " + helper).toStdString());
+        try {
+            if (wire::read(pipe, 8000).command != wire::ready)
+                throw std::runtime_error("Unexpected startup reply");
+        } catch (const std::exception& error) {
+            if (child.isRunning()) child.kill();
+            throw std::runtime_error((helper + " failed during startup: " + String::fromUTF8(error.what())).toStdString());
+        }
     }
     ~Link() {
         if (child.isRunning()) {
@@ -41,6 +54,21 @@ struct Link {
 File catalogueFile(const Settings &s) { return s.home.getChildFile("plugins.json"); }
 File libraryFile(const Settings &s, String name) {
     return s.home.getChildFile("chains").getChildFile(safeName(name) + ".json");
+}
+File pluginModule(const File& bundle) {
+    if (!bundle.isDirectory())
+        return bundle;
+#if JUCE_MAC
+    auto directory = bundle.getChildFile("Contents/MacOS");
+    auto executable = directory.getChildFile(bundle.getFileNameWithoutExtension());
+    if (executable.existsAsFile()) return executable;
+    auto modules = directory.findChildFiles(File::findFiles, false);
+#elif JUCE_LINUX
+    auto modules = bundle.getChildFile("Contents").findChildFiles(File::findFiles, true, "*.so");
+#else
+    auto modules = bundle.findChildFiles(File::findFiles, true, "*.vst3");
+#endif
+    return modules.isEmpty() ? bundle : modules[0];
 }
 } // namespace
 class XiaoGuoQiChuanJieHost::Connection : public Link {
@@ -94,12 +122,7 @@ String xiaoGuoQiChuanJieSignature(const var &chain) {
         auto path = xml->getStringAttribute("file");
         if (!File::isAbsolutePath(path))
             continue;
-        File binary(path);
-        if (binary.isDirectory()) {
-            auto bins = binary.findChildFiles(File::findFiles, true, "*.vst3");
-            if (!bins.isEmpty())
-                binary = bins[0];
-        }
+        auto binary = pluginModule(File(path));
         key += "|" + String(binary.getSize()) + "/" + String(binary.getLastModificationTime().toMilliseconds());
     }
     return key;
@@ -113,20 +136,10 @@ var scanVst(const File &f, const Settings &s, bool retry) {
         throw std::runtime_error("Select an existing VST3 bundle");
     auto key = f.getFullPathName();
     auto saved = pluginCatalogue(s).getProperty(key, {});
-    auto file = f;
-    if (f.isDirectory()) {
-#if JUCE_MAC
-        auto binaries = f.getChildFile("Contents/MacOS").findChildFiles(File::findFiles, false);
-#elif JUCE_LINUX
-        auto binaries = f.getChildFile("Contents").findChildFiles(File::findFiles, true, "*.so");
-#else
-        auto binaries = f.findChildFiles(File::findFiles, true, "*.vst3");
-#endif
-        if (!binaries.isEmpty())
-            file = binaries[0];
-    }
+    auto file = pluginModule(f);
     auto stamp = file.getLastModificationTime().toMilliseconds();
-    if (!retry && saved["mtime"] == var(stamp) && saved["bytes"] == var(file.getSize()))
+    if (!retry && (saved["entries"].isArray() || (bool)saved["blacklisted"]) &&
+        saved["mtime"] == var(stamp) && saved["bytes"] == var(file.getSize()))
         return saved;
     auto record = object();
     put(record, "path", key);

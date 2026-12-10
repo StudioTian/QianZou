@@ -69,7 +69,7 @@ Settings Settings::load(File dir) {
             continue;
         }
         if (section == "user_aliases") {
-            s.aliases[key.toLowerCase()] = val;
+            s.aliases[normaliseAlias(key)] = val;
             continue;
         }
         auto path = [&](File &target) {

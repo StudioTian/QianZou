@@ -1,4 +1,6 @@
 #include "Core.h"
+#include <climits>
+#include <locale>
 
 namespace qianzou {
 const std::vector<Type> &types() {
@@ -74,26 +76,66 @@ static String basename(String name) {
     return name;
 }
 StringArray tokens(String name) {
+    // Use each system's built-in Unicode ctype, independent of setlocale() in the host.
+#if JUCE_WINDOWS
+    static const std::locale unicode("en-US.UTF-8");
+#elif JUCE_MAC
+    static const std::locale unicode("en_US.UTF-8");
+#else
+    static const std::locale unicode("C.UTF-8");
+#endif
+    const auto& chars = std::use_facet<std::ctype<wchar_t>>(unicode);
     const auto s = basename(name);
     StringArray out;
     String word;
-    for (int i = 0; i < s.length(); ++i) {
-        auto c = s[i], prev = i ? s[i - 1] : juce::juce_wchar{}, next = s[i + 1];
-        bool upper = juce::CharacterFunctions::isUpperCase(c);
-        bool split =
-            !juce::CharacterFunctions::isLetterOrDigit(c) ||
-            (upper &&
-             (juce::CharacterFunctions::isLowerCase(prev) ||
-              (juce::CharacterFunctions::isUpperCase(prev) && juce::CharacterFunctions::isLowerCase(next)))) ||
-            juce::CharacterFunctions::isDigit(c) != juce::CharacterFunctions::isDigit(prev);
-        if (split && word.isNotEmpty()) {
-            out.add(word.toLowerCase());
+    auto is = [&](juce::juce_wchar c, std::ctype_base::mask mask) {
+        return c <= WCHAR_MAX && chars.is(mask, static_cast<wchar_t>(c));
+    };
+    juce::juce_wchar previous = 0;
+    for (auto it = s.getCharPointer(); !it.isEmpty();) {
+        auto c = it.getAndAdvance();
+        if (c >= 0x0300 && c <= 0x036f) {
+            if (word.isNotEmpty()) word += String::charToString(c);
+            continue;
+        }
+        auto next = it;
+        while (*next >= 0x0300 && *next <= 0x036f) ++next;
+        // Supplementary characters have no single wchar_t on Windows. Keep ideographs in
+        // learned aliases and allow pictographs to delimit instrument names on every OS.
+        bool literal = c > 0xffff && !(c >= 0x1f000 && c <= 0x1faff);
+        bool letterOrDigit = c > 0xffff ? literal : is(c, std::ctype_base::alnum);
+        bool camelBoundary = is(c, std::ctype_base::upper) &&
+            (is(previous, std::ctype_base::lower) ||
+             (is(previous, std::ctype_base::upper) && is(*next, std::ctype_base::lower)));
+        if ((!letterOrDigit || camelBoundary || is(c, std::ctype_base::digit) != is(previous, std::ctype_base::digit)) &&
+            word.isNotEmpty()) {
+            out.add(word);
             word.clear();
         }
-        if (juce::CharacterFunctions::isLetterOrDigit(c)) word += String::charToString(c);
+        if (letterOrDigit) word += String::charToString(literal ? c : chars.tolower(static_cast<wchar_t>(c)));
+        previous = c;
     }
-    if (word.isNotEmpty()) out.add(word.toLowerCase());
+    if (word.isNotEmpty()) out.add(word);
     return out;
+}
+
+// Fold Latin accents only for matching; clean names and file paths retain their spelling.
+static String aliasKey(const String& word) {
+    if (word.getNumBytesAsUTF8() == static_cast<size_t>(word.length())) return word;
+    static const auto accented = "àáâãäåāăąçćčďèéêëēĕėęěìíîïīĭįłñńňòóôõöøōŏőřśšşťùúûüūŭůűųýÿźżž"_js;
+    static const String plain = "aaaaaaaaacccdeeeeeeeeeiiiiiiilnnnooooooooorssstuuuuuuuuuyyzzz";
+    auto folded = word.replaceCharacters(accented, plain).replace("ß"_js,"ss").replace("œ"_js,"oe").replace("æ"_js,"ae");
+    String result;
+    bool latinBase = false;
+    for (auto c : folded) {
+        if (c >= 0x0300 && c <= 0x036f && latinBase) continue;
+        result += String::charToString(c);
+        latinBase = c >= 'a' && c <= 'z';
+    }
+    return result;
+}
+String normaliseAlias(const String& alias) {
+    return aliasKey(tokens(alias).joinIntoString(" "));
 }
 static bool oneEdit(String a, String b) {
     if (std::abs(a.length() - b.length()) > 1) return false;
@@ -130,6 +172,7 @@ static bool has(const StringArray &t, const String &choices) {
 }
 Classification classify(const String &name, const Aliases &aliases) {
     auto t = tokens(name);
+    for (auto& word : t) word = aliasKey(word);
     String words = " " + t.joinIntoString(" ") + " ", matched;
     int best = 0, type = indexOf("Unclassified");
     double certainty = 0;
@@ -142,12 +185,13 @@ Classification classify(const String &name, const Aliases &aliases) {
         }
     };
     for (const auto &[alias, target] : aliases) {
-        auto key = tokens(alias).joinIntoString(" ");
+        auto key = normaliseAlias(alias);
         if (key.isNotEmpty() && words.contains(" " + key + " "))
             choose(indexOf(target), key, 1000 + key.length(), 1);
     }
     for (int i = 0; i < (int)types().size(); ++i) {
         for (auto word : StringArray::fromTokens(types()[i].words, "|", "")) {
+            word = aliasKey(word);
             if (words.contains(" " + word + " ")) {
                 int priority = 100 + 10 * word.containsChar(' ') +
                                (word == "808" || word == "drums" || word == "synth" ? -8 : 0);

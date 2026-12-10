@@ -8,7 +8,9 @@
 #endif
 #include "core/Core.h"
 #include "gui/ReviewModel.h"
+#include "gui/ConsoleApp.h"
 #include <barrier>
+#include <clocale>
 #include <future>
 #include <iostream>
 #include <numbers>
@@ -51,6 +53,22 @@ File writeWav(const File &root, String name, int nc, double seconds, std::functi
         if (!writer->write(channels.data(), n)) throw std::runtime_error("WAV fixture write failed");
     }
     return file;
+}
+void classifierLocaleTests() {
+    // setlocale is process-wide. Run this before any jobs or JUCE message threads exist.
+    const std::string previous = std::setlocale(LC_ALL, nullptr);
+    require(std::setlocale(LC_ALL, "C") != nullptr, "Set the C locale");
+    const auto flute = findType("Flute/clarinet…"_js);
+    const Aliases learned{{"Mélodie"_js, "Cello"}, {"笛子"_js, "Flute/clarinet…"_js}};
+    bool nfc = classify("FLÛTE.wav"_js).type == flute;
+    bool nfd = classify("flu\u0302te.wav"_js).type == flute;
+    bool accentedAlias = classify("Me\u0301lodie2.wav"_js, learned).type == findType("Cello");
+    bool ideographs = classify("笛子2.wav"_js, learned).type == flute;
+    bool separated = classify("Kick🥁.wav"_js).type == findType("Kick");
+    require(std::setlocale(LC_ALL, previous.c_str()) != nullptr, "Restore process locale");
+    require(nfc && nfd, "Uppercase NFC and decomposed flute in the C locale");
+    require(accentedAlias && ideographs, "Unicode learned aliases in the C locale");
+    require(separated, "A pictograph following a track name is a word boundary");
 }
 void classifierTests() {
     struct Example {
@@ -545,6 +563,8 @@ int main() {
     juce::TemporaryFile fixture(
         File::getSpecialLocation(File::currentExecutableFile).getSiblingFile("qianzou-test-fixture"));
     try {
+        classifierLocaleTests();
+        initialiseConsoleApp();
         require(fixture.getFile().createDirectory().wasOk(), "Create private fixture directory");
         parallelCacheWrites(fixture.getFile());
         checks += m10Tests(fixture.getFile());

@@ -12,17 +12,38 @@ int xiaoGuoQiChuanJieTests(const File &root) {
             throw std::runtime_error(("FX: " + why).toStdString());
         ++checks;
     };
+    {
+        auto bundle = root.getChildFile("Fingerprint.vst3");
+#if JUCE_MAC
+        auto module = bundle.getChildFile("Contents/MacOS/Fingerprint");
+#elif JUCE_LINUX
+        auto module = bundle.getChildFile("Contents/native-linux/Fingerprint.so");
+#else
+        auto module = bundle.getChildFile("Contents/native-win/Fingerprint.vst3");
+#endif
+        juce::XmlElement xml("PLUGIN");
+        xml.setAttribute("file", bundle.getFullPathName());
+        auto entry = object(), chain = object();
+        put(entry, "description", xml.toString());
+        put(chain, "plugins", juce::Array<var>{entry});
+        expect(module.getParentDirectory().createDirectory().wasOk() && module.replaceWithText("module"),
+               "create bundle fingerprint fixture");
+        auto signature = xiaoGuoQiChuanJieSignature(chain);
+        expect(module.appendData("v2", 2) && xiaoGuoQiChuanJieSignature(chain) != signature,
+               "an in-place update of the module invalidates the render cache");
+    }
     auto scan = [&](String n) {
         auto bundle = File::getSpecialLocation(File::currentExecutableFile)
                           .getSiblingFile(n + "_artefacts/Release/VST3/" + n + ".vst3");
         return scanVst(bundle, settings);
     };
+    auto probe = scan("QianZouProbe");
+    expect(probe["entries"].size() == 1, "isolated probe scan: " + probe["error"].toString());
+    auto silent = scan("QianZouSilent");
+    expect(silent["entries"].size() == 1, "isolated silent scan: " + silent["error"].toString());
     auto fault = scan("QianZouScanFault");
     expect((bool)fault["blacklisted"], "scanner crash blacklist " + juce::JSON::toString(fault, true));
     expect(juce::JSON::toString(fault) == juce::JSON::toString(scan("QianZouScanFault")), "blacklist reuse");
-    auto probe = scan("QianZouProbe"), silent = scan("QianZouSilent");
-    expect(probe["entries"].size() == 1 && silent["entries"].size() == 1,
-           "isolated scan " + probe["error"].toString());
     auto chain = xiaoGuoQiChuanJieDefaults();
     put(chain, "name", "Probe");
     put(chain, "enabled", true);

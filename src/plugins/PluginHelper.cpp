@@ -5,6 +5,7 @@
 #include <windows.h>
 #endif
 #include <juce_audio_processors/juce_audio_processors.h>
+#include "gui/ConsoleApp.h"
 #include "core/XiaoGuoQiChuanJieWire.h"
 #include "core/XiaoGuoQiChuanJieFilters.h"
 #if !QIANZOU_SCAN
@@ -484,6 +485,7 @@ class Listen final : public AudioIODeviceCallback {
 };
 #endif
 int run(String pipeName) {
+    qianzou::initialiseConsoleApp();
     ScopedJuceInitialiser_GUI init;
     NamedPipe pipe;
     if (!pipe.openExisting(pipeName))
@@ -492,8 +494,9 @@ int run(String pipeName) {
 #if !QIANZOU_SCAN
     Listen player(host);
 #endif
-    std::thread worker([&] {
+    auto serve = [&] {
         try {
+            send(pipe, ready, nullptr, 0, 3000);
             for (;;) {
                 auto m = qianzou::wire::read(pipe, -1);
                 if (m.command == quit)
@@ -570,8 +573,12 @@ int run(String pipeName) {
         } catch (...) {
         }
         MessageManager::callAsync([] { MessageManager::getInstance()->stopDispatchLoop(); });
-    });
+    };
+    std::thread worker;
+    if (!MessageManager::callAsync([&] { worker = std::thread(serve); }))
+        return 3;
     MessageManager::getInstance()->runDispatchLoop();
+    if (!worker.joinable()) return 3;
     worker.join();
     return 0;
 }
