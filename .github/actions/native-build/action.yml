@@ -1,0 +1,87 @@
+name: Build and check QianZou
+description: Build Release targets and run the headless gates on native architectures
+inputs:
+  session-only-keys:
+    description: Exercise the Linux in-memory credential backend
+    default: 'false'
+    required: false
+  arch:
+    description: Target CPU (x64 or arm64)
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      id: juce
+      with:
+        path: external/JUCE
+        key: juce-source-${{ runner.os }}-8.0.15-v1
+    - uses: actions/checkout@v4
+      if: steps.juce.outputs.cache-hit != 'true'
+      with:
+        repository: juce-framework/JUCE
+        ref: '8.0.15'
+        path: external/JUCE
+        persist-credentials: false
+    - name: Linux build and test dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y ninja-build ccache pkg-config xvfb xauth fonts-noto-cjk fonts-noto-core \
+          libasound2-dev libfreetype6-dev libfontconfig1-dev libx11-dev libxext-dev libxinerama-dev \
+          libxrandr-dev libxcursor-dev libxcomposite-dev libgl1-mesa-dev libcurl4-openssl-dev libsecret-1-dev p7zip-full
+    - uses: actions/cache@v4
+      if: runner.os == 'Linux'
+      with:
+        path: ~/.cache/ccache
+        key: ccache-${{ runner.os }}-${{ inputs.arch }}-${{ github.sha }}
+        restore-keys: ccache-${{ runner.os }}-${{ inputs.arch }}-
+    - name: Windows fonts
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (!(Test-Path "$env:WINDIR/Fonts/msjh.ttc")) {
+          Add-WindowsCapability -Online -Name Language.Fonts.Hant~~~und-HANT~0.0.1.0
+        }
+    - name: Build Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: ./build.ps1 -Arch $env:ARCH
+    - name: Build macOS or Linux
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+        QIANZOU_SESSION_KEYS: ${{ inputs.session-only-keys }}
+      run: |
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache CCACHE_MAXSIZE=500M
+        fi
+        bash scripts/build.sh "$ARCH"
+    - name: Windows headless checks
+      if: runner.os == 'Windows' && runner.arch == inputs.arch
+      shell: pwsh
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        $dir = if ($env:ARCH -eq 'x64') { 'build' } else { 'build/windows-arm64' }
+        & "./$dir/qianzou_tests.exe"
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        & "./$dir/qianzou_snapshot.exe" "$env:RUNNER_TEMP/snapshots"
+        exit $LASTEXITCODE
+    - name: macOS or Linux headless checks
+      if: runner.os != 'Windows' && runner.arch == inputs.arch
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          xvfb-run -a "build/linux-$ARCH/qianzou_tests"
+          xvfb-run -a "build/linux-$ARCH/qianzou_snapshot" "$RUNNER_TEMP/snapshots"
+        else
+          "build/macos-$ARCH/qianzou_tests"
+          "build/macos-$ARCH/qianzou_snapshot" "$RUNNER_TEMP/snapshots"
+        fi

@@ -1,0 +1,1375 @@
+#include "HunYinQiPanel.h"
+#include <numbers>
+#include "core/RenderMedia.h"
+namespace qianzou::ui {
+namespace {
+String dbText(double v) { return v <= faderFloor ? "−∞"_js : unitLabel(std::min(v, faderTop), " dB"); }
+void box(Graphics &g, Rectangle<int> a, Style &s) {
+    g.setColour(s.panel);
+    g.fillRoundedRectangle(a.toFloat(), 4);
+    g.setColour(s.line);
+    g.drawRoundedRectangle(a.toFloat().reduced(.5f), 4, 1);
+}
+int capY(Rectangle<int> a, double db) {
+    return a.getBottom() - 6 - juce::roundToInt(faderPosition(db) * std::max(1, a.getHeight() - 12));
+}
+void fader(Graphics &g, Rectangle<int> a, double db, Style &s) {
+    int x = a.getCentreX(), y = capY(a, db);
+    g.setColour(s.bg);
+    g.fillRoundedRectangle((float)x - 3, (float)a.getY() + 5, 6, (float)std::max(1, a.getHeight() - 10), 3);
+    for (int tick : {-60, -35, -18, -12, -6, 0, 6, 12}) {
+        g.setColour(tick == 0 ? s.accent : s.line);
+        g.drawHorizontalLine(capY(a, tick), (float)x - 13, (float)x - 6);
+    }
+    g.setColour(s.muted);
+    g.fillRoundedRectangle((float)x - 13, (float)y - 6, 26, 12, 2);
+    g.setColour(s.panel);
+    for (int d : {-3, 3})
+        g.drawHorizontalLine(y + d, (float)x - 9, (float)x + 9);
+    g.setColour(s.light ? juce::Colours::black : juce::Colours::white);
+    g.drawHorizontalLine(y, (float)x - 12, (float)x + 12);
+}
+void meterBar(Graphics &g, Rectangle<int> a, const HunYinQiPlayer::Bar &v, Style &s) {
+    auto h = [&](float level) {
+        return juce::roundToInt(a.getHeight() * std::clamp(1. + powerDb(level * level) / 60., 0., 1.));
+    };
+    g.setColour(s.bg);
+    g.fillRect(a);
+    g.setColour(s.accent.withAlpha(.38f));
+    g.fillRect(a.withTop(a.getBottom() - h(v.peak)));
+    g.setColour(s.accent);
+    g.fillRect(a.withTop(a.getBottom() - h(v.rms)));
+    if (v.peak >= 1) {
+        g.setColour(s.red);
+        g.fillRect(a.withHeight(3));
+    }
+}
+} // namespace
+class LinkButton final : public juce::TextButton {
+  public:
+    LinkButton() : TextButton("LINK") {}
+    void paintButton(Graphics &g, bool over, bool down) override {
+        auto on = getToggleState();
+        getLookAndFeel().drawButtonBackground(g, *this, findColour(on ? buttonOnColourId : buttonColourId), over,
+                                              down);
+        g.setColour(
+            findColour(on ? textColourOnId : textColourOffId).withMultipliedAlpha(isEnabled() ? 1.f : .3f));
+        juce::Path links;
+        links.addRoundedRectangle(-9, -3, 11, 6, 3);
+        links.addRoundedRectangle(-2, -3, 11, 6, 3);
+        links.applyTransform(
+            juce::AffineTransform::rotation(-.55f).translated(getWidth() * .5f, getHeight() * .5f));
+        g.strokePath(links, juce::PathStrokeType(1.5f));
+    }
+};
+class HunYinQiPanel::Strip final : public juce::Component, public juce::SettableTooltipClient {
+  public:
+    Strip(HunYinQiPanel &d, int index) : p(d), i(index) {
+        for (auto [key, label] : std::initializer_list<std::pair<String, String>>{{"duiQi", "Align"},
+                                                                                  {"lpf", "LPF"},
+                                                                                  {"hpf", "HPF"},
+                                                                                  {"zaoYinMen", "Gate"},
+                                                                                  {"dengHuaQi", "EQ"},
+                                                                                  {"quChuJingYin", "Strip silence"},
+                                                                                  {"xiaoFengQi", "Clipper"},
+                                                                                  {"xiaoGuoQiChuanJie", "FX chain"},
+                                                                                  {"quLouYin","Bleed reduction"}}) {
+            if(p.cuHun)break;
+            if(key=="quLouYin" && (!p.track(i) || !p.track(i)->plan.hasProperty("quLouYin"))) continue;
+            if(auto* t=p.track(i);t && t->fxCopy){
+                if(String(key)=="hpf"&&t->stereoCopy){key="kuanDu";label="Width";}
+                else if(String(key)!="duiQi"&&String(key)!="xiaoGuoQiChuanJie")continue;
+            }
+            keys.add(key);
+            auto *b = ops.add(new juce::TextButton(label));
+            addAndMakeVisible(b);
+            b->setEnabled(StringArray{"lpf", "hpf", "zaoYinMen", "quChuJingYin","dengHuaQi","xiaoFengQi","xiaoGuoQiChuanJie","kuanDu"}.contains(key));
+            b->onClick = [this, key] {
+                auto *t = p.track(i);
+                if (!t)
+                    return;
+                auto op = t->plan[juce::Identifier(key)];
+                auto u = op["user"].clone();
+                if (!u.getDynamicObject())
+                    u = object();
+                put(u, "enabled", !enabled(op));
+                p.modify(t->name, key, u);
+            };
+        }
+        for (auto *b : std::initializer_list<juce::TextButton *>{&solo, &mute, &link})
+            addAndMakeVisible(b);
+        solo.onClick = [this] {
+            p.desk.listen(i, true);
+            p.sync(p.cuHun);
+            p.updateCards();
+        };
+        mute.onClick = [this] {
+            p.desk.listen(i, false);
+            p.sync(p.cuHun || p.desk.channels[i].copy);
+            p.updateCards();
+        };
+        link.onClick = [this] {
+            p.desk.link(i, juce::ModifierKeys::currentModifiers.isShiftDown());
+            p.sync();
+        };
+        link.setTooltip("Link to the next channel. Shift links a range.");
+        setName(p.desk.channels[i].id);
+        refresh();
+    }
+    void refresh() {
+        auto &c = p.desk.channels[i];
+        auto *t = p.track(i);
+        for (int j = 0; j < ops.size(); ++j)
+            if (t) {
+                auto op = t->plan[juce::Identifier(keys[j])];
+                if (keys[j] == "duiQi") {
+                    ops[j]->setEnabled((bool)value(op)["offered"]);
+                    ops[j]->setButtonText(enabled(op) ? duiQiLabel(op) : String("Align"));
+                }
+                if(keys[j]=="quLouYin") ops[j]->setEnabled(value(op)["sessionOn"] && value(op)["offered"]);
+                if(t->fxCopy&&keys[j]!="xiaoGuoQiChuanJie"&&keys[j]!="kuanDu"){ops[j]->setEnabled(false);ops[j]->setButtonText(keys[j]=="duiQi"?"= v1":dash);}
+                else if(keys[j]=="dengHuaQi")ops[j]->setEnabled((bool)value(op)["offered"]);
+                ops[j]->setToggleState(enabled(op), juce::dontSendNotification);
+                ops[j]->setTooltip(op["reason"].toString());
+            }
+        solo.setToggleState(c.solo, juce::dontSendNotification);
+        mute.setToggleState(c.mute, juce::dontSendNotification);
+        link.setEnabled(i + 1 < (int)p.desk.channels.size());
+        link.setToggleState(link.isEnabled() && c.link == p.desk.channels[i + 1].id, juce::dontSendNotification);
+        repaint();
+    }
+    int labelWidth(int index, int height) const {
+        if (index >= ops.size()) return 0;
+        auto& button = *ops[index];
+        auto face = p.ctx.style.getTextButtonFont(button,height);
+        return juce::GlyphArrangement::getStringWidthInt(face, displayText(button.getButtonText()))
+               + 2 * (Style::textButtonInset + 1);
+    }
+    int minimumWidth() const {
+        int width = 87;
+        for (int j=0; j<ops.size(); j+=2)
+            width = std::max(width, 8 + labelWidth(j,20) + labelWidth(j+1,20));
+        return width;
+    }
+    void resized() override {
+        auto a = getLocalBounds().reduced(4);
+        head = a.removeFromTop(42);
+        auto buttons = a.removeFromTop(p.cuHun?0:std::min(88, a.getHeight() / 3));
+        int h = buttons.getHeight() / std::max(4,(ops.size()+1)/2);
+        for (int j = 0; j < ops.size(); j += 2) {
+            auto row = buttons.removeFromTop(h);
+            int split = j+1 == ops.size() ? row.getWidth() :
+                juce::jlimit(labelWidth(j,h-2), std::max(labelWidth(j,h-2),row.getWidth()-labelWidth(j+1,h-2)),
+                             row.getWidth()/2);
+            ops[j]->setBounds(row.removeFromLeft(split).reduced(1));
+            if(j+1<ops.size())ops[j + 1]->setBounds(row.reduced(1));
+        }
+        pan = a.removeFromTop(28).reduced(3, 1);
+        auto sm = a.removeFromTop(23);
+        solo.setBounds(sm.removeFromLeft(sm.getWidth() / 2).reduced(1));
+        mute.setBounds(sm.reduced(1));
+        tape = a.removeFromBottom(30).reduced(0, 2);
+        auto db = a.removeFromBottom(23);
+        link.setBounds(db.removeFromRight(std::min(38, db.getWidth() / 2)).reduced(1));
+        dbBox = db;
+        a = a.reduced(2, 4);
+        meter = a.removeFromRight(std::clamp(a.getWidth() / 5, 8, 18));
+        slot = a;
+    }
+    void paint(Graphics &g) override {
+        auto &s = p.ctx.style;
+        auto &c = p.desk.channels[i];
+        bool selected = p.desk.picked.count(i);
+        box(g, getLocalBounds().reduced(1), s);
+        auto colour = s.family(c.family);
+        if (selected) {
+            g.setColour(colour);
+            g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1.5f), 4, 2);
+        }
+        if (auto *t = p.track(i)) {
+            auto icon = head.withHeight(23).withSizeKeepingCentre(22, 22);
+            typeIcon(g, types()[t->classification.type], icon.toFloat(), colour);
+            caption(g, t->copyTag.isEmpty()?c.type:t->copyTag+" · "_js+c.type, head.withTrimmedTop(23), s.ink, 11, true, Justification::centred);
+        }
+        int px = pan.getX() + juce::roundToInt((c.pan + 1) * .5 * (pan.getWidth() - 1));
+        caption(g, c.pan == 0 ? "C" : String(juce::roundToInt(std::abs(c.pan) * 100)) + (c.pan < 0 ? " L" : " R"),
+                pan.withHeight(16), s.muted, 11, false, Justification::centred);
+        g.setColour(s.line);
+        g.drawHorizontalLine(pan.getBottom() - 6, (float)pan.getX(), (float)pan.getRight());
+        g.setColour(colour);
+        g.fillEllipse((float)px - 3, (float)pan.getBottom() - 9, 6, 6);
+        fader(g, slot, c.db, s);
+        auto bars = p.player.bars[c.id];
+        auto m = meter;
+        auto *t = p.track(i);
+        if (t &&
+            (t->plan.hasProperty("joinTrack") || ((int)t->data["channels"] > 1 && !enabled(t->plan["mono"])))) {
+            meterBar(g, m.removeFromLeft(m.getWidth() / 2).reduced(1, 0), bars[0], s);
+            meterBar(g, m.reduced(1, 0), bars[1], s);
+        } else
+            meterBar(g, m.reduced(1, 0), bars[0], s);
+        caption(g, dbText(c.db), dbBox, s.ink, 11, true, Justification::centred, true);
+        auto paper = s.light ? juce::Colour(0xffe7dbb9) : juce::Colour(0xffd9ccaa);
+        g.setColour(paper.interpolatedWith(colour, .14f));
+        g.fillRect(tape);
+        caption(g, c.tape, tape.reduced(3, 0), juce::Colour(0xff282b29), 13, true, Justification::centred,false,true);
+    }
+    void mouseDown(const juce::MouseEvent &e) override {
+        if (e.mods.isPopupMenu()) {
+            p.trackMenu(i);
+            return;
+        }
+        auto point = e.getPosition();
+        if (!p.desk.picked.count(i) || head.contains(point) || tape.contains(point))
+            p.select(i, e.mods);
+        if (pan.contains(point)) {
+            dragPan = true;
+            setPan(e.x);
+        }
+        if (slot.contains(point) && std::abs(e.y - capY(slot, p.desk.channels[i].db)) <= 8) {
+            dragFader = true;
+            startPos = faderPosition(p.desk.channels[i].db);
+            lastDb = faderDb(startPos);
+        }
+    }
+    void mouseDrag(const juce::MouseEvent &e) override {
+        if (dragPan)
+            setPan(e.x);
+        if (dragFader) {
+            auto db =
+                faderDb(startPos - e.getDistanceFromDragStartY() / (double)std::max(1, slot.getHeight() - 12));
+            p.desk.moveFader(i, db - lastDb, e.mods.isAltDown());
+            lastDb = db;
+            p.sync();
+        }
+    }
+    void mouseUp(const juce::MouseEvent &) override { dragPan = dragFader = false; }
+    void mouseDoubleClick(const juce::MouseEvent &e) override {
+        if (pan.contains(e.getPosition())) {
+            p.desk.channels[i].panEdited = true;
+            if(!p.desk.channels[i].panLocked)p.desk.channels[i].pan = 0;
+            p.sync();
+        } else if (tape.contains(e.getPosition()))
+            renameTape();
+        else if (slot.contains(e.getPosition()) && std::abs(e.y - capY(slot, p.desk.channels[i].db)) <= 8) {
+            p.desk.moveFader(i, -p.desk.channels[i].db, e.mods.isAltDown());
+            p.sync();
+        }
+    }
+    void mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) override {
+        if (!p.desk.picked.count(i))
+            p.select(i, e.mods);
+        double step = w.deltaY > 0 ? 1 : -1;
+        if (pan.contains(e.getPosition())) {
+            p.desk.channels[i].panEdited = true;
+            if(!p.desk.channels[i].panLocked)p.desk.channels[i].pan = std::clamp(p.desk.channels[i].pan + step * .05, -1., 1.);
+        } else
+            p.desk.moveFader(i, step * (e.mods.isCtrlDown() ? .1 : .5), e.mods.isAltDown());
+        p.sync();
+    }
+    void renameTape() {
+        if(p.cuHun)return;
+        auto t = p.track(i);
+        if (!t)
+            return;
+        auto id = t->name;
+        p.nameAt(p.getLocalArea(this, tape), t->output, [&p = p, id](String text) {
+            p.write(id, "handName", text);
+            p.refreshReview();
+        });
+    }
+
+  private:
+    HunYinQiPanel &p;
+    int i;
+    StringArray keys;
+    juce::OwnedArray<juce::TextButton> ops;
+    juce::TextButton solo{"S"}, mute{"M"};
+    LinkButton link;
+    Rectangle<int> head, pan, slot, tape, meter, dbBox;
+    bool dragFader = false, dragPan = false;
+    double startPos = 0, lastDb = 0;
+    void setPan(int x) {
+        p.desk.channels[i].panEdited = true;
+        if(!p.desk.channels[i].panLocked)p.desk.channels[i].pan = std::clamp(2. * (x - pan.getX()) / std::max(1, pan.getWidth() - 1) - 1, -1., 1.);
+        p.sync();
+    }
+};
+class HunYinQiPanel::Overview final : public juce::Component {
+  public:
+    explicit Overview(HunYinQiPanel &owner) : p(owner) { setName("Song overview and part markers"); }
+    void paint(Graphics &g) override {
+        auto &d = p.desk;
+        auto &s = p.ctx.style;
+        box(g, getLocalBounds(), s);
+        auto a = getLocalBounds().reduced(4);
+        auto wave = a.withTrimmedTop(22).withTrimmedBottom(8);
+        double max = *std::max_element(d.overview.begin(), d.overview.end());
+        g.setColour(s.muted);
+        for (int i = 0; i < wave.getWidth(); ++i) {
+            double y =
+                std::sqrt(
+                    d.overview[std::min(d.overview.size() - 1, i * d.overview.size() / (size_t)wave.getWidth())] /
+                    std::max(.00000001, max)) *
+                wave.getHeight() * .45;
+            g.drawVerticalLine(wave.getX() + i, (float)(wave.getCentreY() - y),
+                               (float)(wave.getCentreY() + y + 1));
+        }
+        auto left = x(d.stretch.start), right = x(d.stretch.start + d.stretch.length);
+        auto region = Rectangle<int>::leftTopRightBottom(left, 22, right, getHeight() - 3);
+        g.setColour(s.accent.withAlpha(.13f));
+        g.fillRect(region);
+        g.setColour(s.accent);
+        g.drawRect(region);
+        plaques.clear();
+        for (int i = 0; i < (int)d.parts.size(); ++i) {
+            auto &m = d.parts[i];
+            auto label = String(i + 1) + (m.name.isEmpty() ? String{} : "  " + m.name);
+            int px = x(m.at),
+                w = std::clamp(juce::GlyphArrangement::getStringWidthInt(font(12, true), label) + 14, 23, 160);
+            auto chip = Rectangle<int>(std::min(px, getWidth() - w), 2, w, 19);
+            plaques.push_back(chip);
+            g.setColour(s.line);
+            g.drawVerticalLine(px, 21, (float)getHeight() - 4);
+            g.setColour(s.raised);
+            g.fillRoundedRectangle(chip.toFloat(), 3);
+            caption(g, label, chip, s.ink, 12, true, Justification::centred);
+        }
+        if (auto *t = p.track(d.primary);
+            t && enabled(t->plan["quChuJingYin"]) && p.section && !p.section->blocks.empty()) {
+            for (auto &stem : p.section->blocks[0]->stems)
+                if (stem.id == t->name) {
+                    g.setColour(s.family(types()[t->classification.type].family));
+                    for (auto &clip : stem.clips)
+                        g.fillRect(x(clip.start), getHeight() - 6, std::max(1, x(clip.end) - x(clip.start)), 3);
+                }
+        }
+        int at = x(p.player.position());
+        g.setColour(s.ink);
+        g.drawVerticalLine(at, 22, (float)getHeight() - 4);
+    }
+    void mouseMove(const juce::MouseEvent &e) override { cursor = time(e.x); }
+    void mouseDown(const juce::MouseEvent &e) override {
+        cursor = time(e.x);
+        if(p.cuHun){p.player.seek(cursor);mode=0;return;}
+        part = hit(e.getPosition());
+        old = p.desk.stretch;
+        mode = 0;
+        if (e.mods.isPopupMenu()) {
+            juce::PopupMenu menu;
+            auto self = SafePointer<Overview>(this);
+            int index = part;
+            double at = cursor;
+            if (index >= 0) {
+                menu.addItem("Rename marker…"_js, [self, index] {
+                    if (self)
+                        self->renamePart(index);
+                });
+                menu.addItem("Delete marker", [self, index] {
+                    if (self && index < (int)self->p.desk.parts.size()) {
+                        self->p.desk.parts.erase(self->p.desk.parts.begin() + index);
+                        self->p.sync();
+                    }
+                });
+            } else
+                menu.addItem("Add marker here", [self, at] {
+                    if (self) {
+                        self->p.desk.addPart(at);
+                        self->p.sync();
+                    }
+                });
+            menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this).withMousePosition());
+            return;
+        }
+        if (part >= 0)
+            mode = 1;
+        else if (std::abs(e.x - x(old.start)) <= 6)
+            mode = 2;
+        else if (std::abs(e.x - x(old.start + old.length)) <= 6)
+            mode = 3;
+        else
+            mode = 4;
+    }
+    void mouseDrag(const juce::MouseEvent &e) override {
+        cursor = time(e.x);
+        if (mode == 1) {
+            p.desk.movePart(part, cursor, e.mods.isShiftDown());
+            p.sync();
+        } else if (mode >= 2) {
+            double delta = time(e.x) - time(e.getMouseDownX());
+            auto s = old;
+            if (mode == 2) {
+                s.start += delta;
+                s.length -= delta;
+            } else if (mode == 3)
+                s.length += delta;
+            else
+                s.start += delta;
+            p.desk.stretch = clampStretch(s, p.desk.duration, p.desk.grid);
+            repaint();
+        }
+    }
+    void mouseUp(const juce::MouseEvent &e) override {
+        if (mode >= 2 && e.mouseWasDraggedSinceMouseDown()) {
+            p.sync();
+            p.request();
+        } else if (mode == 4 && e.getNumberOfClicks() == 1) {
+            if (cursor >= old.start && cursor < old.start + old.length)
+                p.player.seek(cursor);
+            else {
+                p.desk.stretch = p.desk.stretchAt(cursor);
+                p.sync();
+                p.request();
+            }
+        }
+        mode = 0;
+    }
+    void mouseDoubleClick(const juce::MouseEvent &e) override {
+        if(p.cuHun)return;
+        int i = hit(e.getPosition());
+        if (i >= 0)
+            renamePart(i);
+        else {
+            p.desk.addPart(time(e.x), {}, e.mods.isShiftDown());
+            p.sync();
+        }
+    }
+    double cursor = 0;
+
+  private:
+    HunYinQiPanel &p;
+    int mode = 0, part = -1;
+    Stretch old;
+    std::vector<Rectangle<int>> plaques;
+    int x(double sec) const {
+        return 4 + juce::roundToInt(sec / std::max(.00001, p.desk.duration) * (getWidth() - 8));
+    }
+    double time(int px) const {
+        return p.desk.duration * std::clamp((px - 4.) / std::max(1, getWidth() - 8), 0., 1.);
+    }
+    int hit(juce::Point<int> pt) const {
+        for (int i = (int)plaques.size(); --i >= 0;)
+            if (plaques[i].contains(pt))
+                return i;
+        return -1;
+    }
+    void renamePart(int i) {
+        if (i < 0 || i >= (int)plaques.size())
+            return;
+        p.nameAt(p.getLocalArea(this, plaques[i]).withWidth(150), p.desk.parts[i].name, [this, i](String s) {
+            if (i < (int)p.desk.parts.size()) {
+                p.desk.parts[i].name = s;
+                p.sync();
+            }
+        });
+    }
+};
+class HunYinQiPanel::Master final : public juce::Component {
+  public:
+    explicit Master(HunYinQiPanel &owner) : p(owner) {
+        for (auto *b : {&boost0, &boost6, &boost10, &mono, &ref, &clearS, &clearM})
+            addAndMakeVisible(b);
+        int n = 0;
+        for (auto *b : {&boost0, &boost6, &boost10}) {
+            int db = n++ == 0 ? 0 : b == &boost6 ? 6 : 10;
+            b->setColour(juce::TextButton::textColourOnId, p.ctx.style.amber);
+            b->onClick = [this, db] {
+                p.monitor.boost = db;
+                p.sync(false);
+            };
+        }
+        mono.onClick = [this] {
+            p.monitor.mono = !p.monitor.mono;
+            p.sync(false);
+        };
+        ref.onClick = [this] {
+            if (!referenceFile(p.ctx.session, p.review, p.desk).existsAsFile()) {
+                p.chooseRef();
+                return;
+            }
+            p.monitor.ref = !p.monitor.ref;
+            p.refMatched = false;
+            p.sync(false);
+        };
+        ref.addMouseListener(this, false);
+        ref.setTooltip("Compare the loudness-matched reference. Right-click to choose a file.");
+        clearS.onClick = [this] {
+            for (auto &c : p.desk.channels)
+                c.solo = false;
+            p.sync(false);
+        };
+        clearM.onClick = [this] {
+            for (auto &c : p.desk.channels)
+                c.mute = false;
+            p.sync(p.cuHun);
+        };
+        setName("Master");
+    }
+    void refresh() {
+        for (auto [b, on] :
+             std::initializer_list<std::pair<juce::TextButton *, bool>>{{&boost0, p.monitor.boost == 0},
+                                                                        {&boost6, p.monitor.boost == 6},
+                                                                        {&boost10, p.monitor.boost == 10},
+                                                                        {&mono, p.monitor.mono},
+                                                                        {&ref, p.monitor.ref}})
+            b->setToggleState(on, juce::dontSendNotification);
+        clearS.setEnabled(
+            std::any_of(p.desk.channels.begin(), p.desk.channels.end(), [](auto &c) { return c.solo; }));
+        clearM.setEnabled(
+            std::any_of(p.desk.channels.begin(), p.desk.channels.end(), [](auto &c) { return c.mute; }));
+        if(p.section)ref.setTooltip(referenceFile(p.ctx.session,p.review,p.desk).getFileName()+"  "+p.section->referenceInfo+"  Match "+dbLabel(powerDb(p.monitor.refGain*p.monitor.refGain))+" dB");
+        ref.setButtonText(referenceFile(p.ctx.session, p.review, p.desk).existsAsFile() ? "REF" : "REF…"_js);
+        repaint();
+    }
+    void resized() override {
+        auto a = getLocalBounds().reduced(9);
+        a.removeFromTop(21);
+        screen = a.removeFromTop(std::min(92, a.getHeight() / 3));
+        boostTitle = a.removeFromTop(16);
+        auto row = a.removeFromTop(23);
+        int w = row.getWidth() / 4;
+        for (auto *b : {&boost0, &boost6, &boost10, &mono})
+            b->setBounds(row.removeFromLeft(w).reduced(1));
+        row = a.removeFromTop(25);
+        w = row.getWidth() / 3;
+        for (auto *b : {&ref, &clearS, &clearM})
+            b->setBounds(row.removeFromLeft(w).reduced(1));
+        a.removeFromTop(10);
+        slot = a.removeFromLeft(std::min(47, a.getWidth() / 4)).withTrimmedBottom(21);
+        vu = a;
+        refresh();
+    }
+    void paint(Graphics &g) override {
+        auto &s = p.ctx.style;
+        box(g, getLocalBounds(), s);
+        caption(g, "MASTER", getLocalBounds().reduced(10, 3).withHeight(21), s.ink, 14, true);
+        g.setColour(s.bg);
+        g.fillRoundedRectangle(screen.toFloat(), 3);
+        caption(g, "MONITOR BOOST", boostTitle, s.muted, 10, true);
+        auto d = screen.reduced(7, 1);
+        auto &m = p.player.meter;
+        auto row = d.removeFromTop(18);
+        caption(g, "INTEGRATED", row.removeFromLeft(85), s.muted, 11, true);
+        caption(g, m.maximum > 0 ? "● OVER"_js : "OVER", row, m.maximum > 0 ? s.red : s.muted, 10, true,
+                Justification::centredRight);
+        caption(g, dbLabel(m.integrated) + " LUFS", d.removeFromTop(28), s.accent, 23, true,
+                Justification::centredLeft, true);
+        auto metrics = [&](String l, double v, String r, double w) {
+            auto line = d.removeFromTop(14);
+            caption(g, l + "  " + dbLabel(v), line.removeFromLeft(line.getWidth() / 2), s.ink, 11, false,
+                    Justification::centredLeft, true);
+            caption(g, r + "  " + dbLabel(w), line, r == "TRUE PK" && w > 0 ? s.red : s.ink, 11, false,
+                    Justification::centredLeft, true);
+        };
+        metrics("SHORT", m.shortTerm, "RMS", m.rms);
+        metrics("PEAK", m.peak, "TRUE PK", m.truePeak);
+        caption(g, "MAX  " + dbLabel(m.maximum), d, s.muted, 10, true);
+        fader(g, slot, p.desk.master, s);
+        caption(g, dbText(p.desk.master), slot.withY(slot.getBottom()).withHeight(20), s.ink, 11, true,
+                Justification::centred);
+        auto a = vu;
+        auto top = a.removeFromTop(a.getHeight() / 2);
+        needle(g, top, "MASTER  VU", m.masterVu(p.ctx.settings.vuZero));
+        auto *selected = p.track(p.desk.primary);
+        needle(g, a, "CHANNEL  VU",
+               selected ? m.channelVu(p.cuHun?(double)selected->data["rms"]:estimatedOutput(*selected, p.ctx.settings.maxBoost)) : silenceDb);
+    }
+    void mouseDown(const juce::MouseEvent &e) override {
+        if (e.eventComponent == &ref) {
+            if (e.mods.isPopupMenu())
+                p.refMenu();
+            return;
+        }
+        if (vu.contains(e.getPosition()) && e.mods.isPopupMenu()) {
+            if(!p.cuHun)p.openExportMenu();
+            return;
+        }
+        if (screen.contains(e.getPosition()))
+            p.player.resetMeter();
+        grab = slot.contains(e.getPosition()) && std::abs(e.y - capY(slot, p.desk.master)) <= 8;
+        start = faderPosition(p.desk.master);
+    }
+    void mouseDrag(const juce::MouseEvent &e) override {
+        if (grab) {
+            p.desk.master =
+                faderDb(start - e.getDistanceFromDragStartY() / (double)std::max(1, slot.getHeight() - 12));
+            p.sync();
+        }
+    }
+    void mouseDoubleClick(const juce::MouseEvent &e) override {
+        if (slot.contains(e.getPosition())) {
+            p.desk.master = 0;
+            p.sync();
+        }
+    }
+    void mouseWheelMove(const juce::MouseEvent &e, const juce::MouseWheelDetails &w) override {
+        if (slot.contains(e.getPosition())) {
+            p.desk.master = std::clamp(p.desk.master + std::copysign(e.mods.isCtrlDown() ? .1 : .5, w.deltaY),
+                                       faderFloor, faderTop);
+            p.sync();
+        }
+    }
+
+  private:
+    HunYinQiPanel &p;
+    juce::TextButton boost0{"0"}, boost6{"+6"}, boost10{"+10"}, mono{"MONO"}, ref{"REF"}, clearS{"CLEAR S"},
+        clearM{"CLEAR M"};
+    Rectangle<int> screen, slot, vu, boostTitle;
+    double start = 0;
+    bool grab = false;
+    void needle(Graphics &g, Rectangle<int> box, String label, double db) {
+        auto &s = p.ctx.style;
+        box = box.reduced(2);
+        g.setColour(s.raised);
+        g.fillRoundedRectangle(box.toFloat(), 4);
+        caption(g, label, box.removeFromTop(18), s.muted, 10, true, Justification::centred);
+        auto a = box.reduced(5);
+        if (a.isEmpty())
+            return;
+        auto point = [&](double v) {
+            double frac = std::clamp((v + 20) / 23., 0., 1.);
+            return juce::Point<float>((float)(a.getX() + frac * a.getWidth()),
+                                      (float)(a.getY() + a.getHeight() * (.22 + .25 * std::pow(2 * frac - 1, 2))));
+        };
+        juce::Path scale;
+        for (int i = -20; i <= 3; ++i) {
+            auto pt = point(i);
+            if (i == -20)
+                scale.startNewSubPath(pt);
+            else
+                scale.lineTo(pt);
+        }
+        g.setColour(s.muted);
+        g.strokePath(scale, juce::PathStrokeType(1));
+        for (int t : {-20, -10, 0, 3}) {
+            auto pt = point(t);
+            g.setColour(t > 0 ? s.red : s.muted);
+            g.drawVerticalLine((int)pt.x, pt.y - 3, pt.y + 3);
+            caption(g, String(t),
+                    {(int)std::clamp(pt.x - 11.f, (float)a.getX(), (float)std::max(a.getX(), a.getRight() - 22)),
+                     (int)pt.y - 17, 22, 14},
+                    s.muted, 9);
+        }
+        auto pt = point(db);
+        g.setColour(s.amber);
+        g.drawLine((float)a.getCentreX(), (float)a.getBottom(), pt.x, pt.y, 2);
+    }
+};
+HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
+    : EditorPanel(std::move(c), kind), desk(ctx.review, ctx.state["hunYinQi"]), review(ctx.review) {
+    cuHun = kind == Page::cuHun;
+    if (cuHun) {
+        manifest = juce::JSON::parse(ctx.rendered.getChildFile("Report/report.json"));
+        if (!manifest.hasProperty("lengthSamples")) {
+            auto rows = manifest["outputs"];
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+            for (int i = 0; i < rows.size(); ++i) {
+                auto row = rows[i];
+                auto path = row["path"].toString();
+                auto f = ctx.rendered.getChildFile(path);
+                if (!f.isAChildOf(ctx.rendered))
+                    continue;
+                if (row["reference"] && !manifest.hasProperty("referencePath"))
+                    put(manifest, "referencePath", path);
+                if (!manifest.hasProperty("lengthSamples"))
+                    if (std::unique_ptr<juce::AudioFormatReader> reader{fm.createReaderFor(f)})
+                        put(manifest, "lengthSamples", reader->lengthInSamples);
+            }
+            put(manifest, "desk", ctx.state["hunYinQi"]);
+            put(manifest, "markers", sessionMarkers(ctx.review.music, ctx.state["hunYinQi"]));
+            auto options = ctx.state["sessionOptions"]["render"];
+            put(manifest, "quChuJingYinBaked",
+                options["quChuJingYin"].toString().contains("udio") || !(bool)options.getProperty("reaper", true));
+        }
+        ctx.settings.panLaw = manifest.getProperty("panLaw", ctx.settings.panLaw);
+        review = cuHunTracks(manifest, ctx.review);
+        auto saved = juce::JSON::parse(ctx.rendered.getChildFile("Report/mix.json"));
+        auto prior = saved["sessionId"] == manifest["sessionId"] ? saved : ctx.state["cuHun"];
+        auto deskManifest = manifest.clone();
+        if (ctx.state["hunYinQi"].isObject())
+            put(deskManifest, "desk", ctx.state["hunYinQi"]);
+        desk = cuHunDesk(review, deskManifest, prior);
+        if (prior.hasProperty("monitorReference") && prior["renderReference"] == manifest["referencePath"])
+            desk.reference = prior["monitorReference"].toString();
+        ctx.session.trackRoot = ctx.rendered;
+        ctx.session.references.clear();
+        if (auto file = manifest["referencePath"].toString(); file.isNotEmpty())
+            ctx.session.references.add(file);
+        monitor.after = true;
+        monitor.yinLiangPiPei = false;
+        monitor.loop = false;
+        addAndMakeVisible(sendDesk);
+        sendDesk.setEnabled(manifest["project"].toString().isNotEmpty() || manifest["writtenProjects"].size()>0);
+        sendDesk.onClick = [this] {
+            sync();
+            if (!save())
+                return;
+            String why;
+            inform(sendCuHun(ctx.rendered, draft["cuHun"], why) ? "Updated the rendered DAW projects."
+                                                                      : why);
+        };
+    }
+    master = std::make_unique<Master>(*this);
+    overview = std::make_unique<Overview>(*this);
+    for (auto *comp : std::initializer_list<juce::Component *>{master.get(), overview.get(), &viewport, &loop,
+                                                               &before, &after, &yinLiangPiPei, &play, &cancel, &showFile})
+        addAndMakeVisible(comp);
+    for (auto *b : {&before, &after, &yinLiangPiPei})
+        b->setVisible(!cuHun);
+    viewport.setViewedComponent(&rack, false);
+    viewport.setScrollBarsShown(false, true);
+    for (String k : {"lpf", "hpf", "zaoYinMen", "quChuJingYin", "tiaoPingQi", "dengHuaQi", "xiaoFengQi","xiaoGuoQiChuanJie","kuanDu"}) {
+        if (cuHun)
+            break;
+        auto *card = cards.add(new ProcessCard(ctx.style, k));
+        addAndMakeVisible(card);
+        card->change = [this](String op, var u) {
+            if (auto *t = track(desk.primary))
+                modify(t->name, op, u);
+        };
+        card->details = [this,k] { quChuJingYinDetails(detailPage(k)); };
+    }
+    for (String k : {"Align"}) {
+        if(cuHun)break;
+        auto *b = bypass.add(new juce::TextButton(k));
+        addAndMakeVisible(b);
+        if (k == "Align")
+            b->onClick = [this] { quChuJingYinDetails(Page::duiQi); };
+        else
+            b->setEnabled(false);
+    }
+    loop.onClick = [this] {
+        monitor.loop = !monitor.loop;
+        sync(false);
+    };
+    before.onClick = [this] {
+        monitor.after = false;
+        sync(false);
+    };
+    after.onClick = [this] {
+        monitor.after = true;
+        sync(false);
+    };
+    yinLiangPiPei.onClick = [this] {
+        monitor.yinLiangPiPei = !monitor.yinLiangPiPei;
+        sync(false);
+    };
+    play.onClick = [this] { togglePlay(); };
+    cancel.onClick = [this] {
+        ++generation;
+        if (dismiss)
+            dismiss();
+    };
+    showFile.onClick = [this] {
+        if (lastFile.existsAsFile())
+            lastFile.revealToUser();
+    };
+    showFile.setVisible(false);
+    needsProposal = !cuHun && !ctx.state["hunYinQi"].hasProperty("length");
+    if(!cuHun)overviewWork = std::async(std::launch::async, [this, r = review, s = ctx.session] {
+        return songOverview(s, r, [this] { return stopping.load(); });
+    });
+    addChildComponent(shield);
+    addChildComponent(progressDot);
+    response = std::make_unique<ResponsePlot>(ctx.style, false);
+    response->compact = true;
+    addAndMakeVisible(*response);
+    response->edit = [this](String op, String field, double x) {
+        if (auto *t = track(desk.primary)) {
+            auto u = t->plan[juce::Identifier(op)]["user"].clone();
+            if (!u.isObject())
+                u = object();
+            put(u, field, x);
+            if (op != "dengHuaQi")
+                put(u, "option", "USER");
+            modify(t->name, op, u);
+        }
+    };
+    response->reset = [this](String op, String field) {
+        if (auto *t = track(desk.primary)) {
+            auto u = t->plan[juce::Identifier(op)]["user"].clone();
+            if (!u.isObject())
+                return;
+            u.getDynamicObject()->removeProperty(field);
+            u.getDynamicObject()->removeProperty(op == "dengHuaQi" ? field + "Hz" : String("option"));
+            modify(t->name, op, u);
+        }
+    };
+    addChildComponent(curveSolo);
+    curveSolo.onClick = [this] {
+        if (desk.primary >= 0) {
+            desk.listen(desk.primary, true);
+            sync(false);
+        }
+    };
+    curveSolo.setTooltip("Solo the selected channel");
+    progressDot.setText("●"_js, juce::dontSendNotification);
+    progressDot.setJustificationType(Justification::centred);
+    progressDot.setTooltip("Calculating the rest of the section…"_js);
+    cancel.toFront(false);
+    initial = !desk.started;
+    shield.setVisible(initial && !memoryPaused);
+    buildStrips();
+    sync(false);
+    request();
+    startTimerHz(24);
+}
+HunYinQiPanel::~HunYinQiPanel() {
+    stopTimer();
+    stopping = true;
+    ++generation;
+    cancelExport = true;
+    player.stop();
+    if (overviewWork.valid())
+        overviewWork.wait();
+    if (preparation.valid())
+        preparation.wait();
+    if (summing.valid())
+        summing.wait();
+    if (writing.valid())
+        writing.wait();
+    if (refWork.valid())
+        refWork.wait();
+    if (liveEdits && ctx.live)
+        ctx.live(var{});
+    viewport.setViewedComponent(nullptr, false);
+}
+const Track *HunYinQiPanel::track(int i) const {
+    if (!juce::isPositiveAndBelow(i, (int)desk.channels.size()))
+        return nullptr;
+    for (auto &t : review.tracks)
+        if (t.name == desk.channels[i].id)
+            return &t;
+    return nullptr;
+}
+void HunYinQiPanel::buildStrips() {
+    bool same = strips.size() == (int)desk.channels.size();
+    for (int i = 0; same && i < strips.size(); ++i)
+        same = strips[i]->getName() == desk.channels[i].id;
+    if (same) {
+        updateCards();
+        return;
+    }
+    strips.clear();
+    for (int i = 0; i < (int)desk.channels.size(); ++i) {
+        auto *s = strips.add(new Strip(*this, i));
+        rack.addAndMakeVisible(s);
+    }
+    updateCards();
+    resized();
+}
+void HunYinQiPanel::updateCards() {
+    auto *t = track(desk.primary);
+    if(response){response->track=t;response->repaint();}
+    for (auto *c : cards) {
+        bool show=t && (c->getName()=="kuanDu" ? t->fxCopy && t->stereoCopy : !t->fxCopy || c->getName()=="xiaoGuoQiChuanJie");
+        c->setVisible(show);c->setEnabled(show);
+        c->show(t ? t->plan[juce::Identifier(c->getName())] : var{});
+        if(t&&section&&section->monoChanges.count(t->name))c->kuanDuReading(section->monoChanges.at(t->name));
+    }
+    repaint();
+}
+void HunYinQiPanel::select(int i, const juce::ModifierKeys &mods, bool pass) {
+    desk.select(i, mods.isCtrlDown() || mods.isCommandDown(), mods.isShiftDown(), pass);
+    updateCards();resized();
+    sync(false);
+}
+bool HunYinQiPanel::apply() {
+    if (!cuHun)
+        return EditorPanel::apply();
+    auto mix = cuHunState(desk);
+    put(mix, "sessionId", manifest["sessionId"]);
+    put(mix, "renderReference", manifest["referencePath"]);
+    put(mix, "monitorReference", desk.reference);
+    put(draft, "cuHun", mix);
+    if (referenceEdited)
+        write("hunYinQi", "reference", desk.reference);
+    if (!EditorPanel::apply())
+        return false;
+    return saveJson(ctx.rendered.getChildFile("Report/mix.json"), mix);
+}
+void HunYinQiPanel::sync(bool persist) {
+    curveSolo.setToggleState(desk.primary >= 0 && desk.channels[desk.primary].solo, juce::dontSendNotification);
+    if (persist)
+        put(draft, cuHun?"cuHun":"hunYinQi", cuHun?cuHunState(desk):desk.save());
+    if (section) {
+        auto listening = monitor;
+        listening.ref = monitor.ref && (realReference || refMatched);
+        if(realReference)listening.refGain=1;
+        player.update(section, desk, ctx.settings.panLaw, listening);
+    }
+    for (auto *s : strips)
+        s->refresh();
+    master->refresh();
+    for (auto [btn, on] : std::initializer_list<std::pair<juce::TextButton *, bool>>{
+             {&loop, monitor.loop}, {&before, !monitor.after}, {&after, monitor.after}, {&yinLiangPiPei, monitor.yinLiangPiPei}})
+        btn->setToggleState(on, juce::dontSendNotification);
+    if (monitor.ref && !realReference) {
+        ++refRevision;
+        refDue = juce::Time::getMillisecondCounterHiRes() + 180;
+    }
+    repaint();
+}
+void HunYinQiPanel::modify(String name, String key, var u) {
+    auto group =
+        std::find_if(review.tracks.begin(), review.tracks.end(), [&](auto &tr) { return tr.name == name; });
+    if (group == review.tracks.end())
+        return;
+    if(key=="tiaoPingQi")editTiaoPingQi(draft,review,*group,u);
+    else for (auto &tr : review.tracks) {
+        if (tr.name != name && !(key == "hpf" && tr.sourceGroup == group->sourceGroup &&
+                                 types()[group->classification.type].name != "Kick"))
+            continue;
+        auto entry = draft.getProperty(tr.name, {}).clone();
+        if (!entry.getDynamicObject())
+            entry = object();
+        if (u.getDynamicObject())
+            put(entry, key, u.clone());
+        else
+            entry.getDynamicObject()->removeProperty(key);
+        put(draft, tr.name, entry);
+    }
+    auto self = SafePointer<HunYinQiPanel>(this);
+    juce::MessageManager::callAsync([self] {
+        if (self)
+            self->refreshReview();
+    });
+}
+void HunYinQiPanel::refreshReview() {
+    auto saved = desk.save();
+    String focus = desk.primary >= 0 ? desk.channels[desk.primary].id : String{};
+    std::map<String, var> data;
+    for (auto &t : review.tracks)
+        data[t.name] = t.data;
+    review = qianzou::review(ctx.session, data, ctx.settings.aliases, draft);
+    auto stored=draft["hunYinQi"]["channels"];if(auto* values=stored.getDynamicObject()){
+        auto entries=saved["channels"];for(auto& p:values->getProperties())if(!entries.hasProperty(p.name))put(entries,p.name,p.value);}
+    HunYinQiDesk revised(review, saved);
+    for (int i = 0; i < (int)revised.channels.size(); ++i) {
+        auto &c = revised.channels[i];
+        for (auto &old : desk.channels)
+            if (c.id == old.id) {
+                c.mute = old.mute;
+                c.solo = old.solo;
+            }
+        if (c.id == focus)
+            revised.select(i, false, false, false);
+    }
+    revised.overview = std::move(desk.overview);
+    desk = std::move(revised);
+    put(draft, "hunYinQi", desk.save());
+    if (ctx.live) {
+        liveEdits = true;
+        ctx.live(draft);
+    }
+    buildStrips();
+    sync();
+    request();
+}
+void HunYinQiPanel::request() {
+    if (generation > 0)
+        needsProposal = false;
+    ++generation;
+    memoryPaused = false;
+    inform(cuHun?"Loading rendered tracks…"_js:"Preparing AFTER…"_js);
+}
+bool HunYinQiPanel::filling() const {
+    return section && section->ready < (size_t)std::llround(section->stretch.length * section->rate);
+}
+void HunYinQiPanel::startPrepare() {
+    auto version = generation.load();
+    launched = version;
+    auto rate = mixSampleRate(review);
+    if (desk.channels.empty() || desk.stretch.length <= 0) {
+        initial = false;
+        section.reset();
+        player.stop();
+        inform("Choose channels in the main table.");
+        cancel.setVisible(false);
+        return;
+    }
+    preparation = std::async(
+        std::launch::async, [this, version, r = review, d = desk, s = ctx.session, prefs = ctx.settings, rate] {
+            auto publish = [this, version](auto result) {
+                std::lock_guard lock(updatesMutex);
+                if (version == generation)
+                    updates.emplace_back(version, std::move(result));
+            };
+            auto cancel = [this, version] { return stopping || version != generation; };
+            auto notice = [this, version](bool pause) {
+                if (version == generation)
+                    memoryPaused = pause;
+            };
+            if (cuHun)
+                prepareCuHunSection(ctx.rendered, manifest, publish, cancel, notice, d.reference, &prefs);
+            else
+                prepareSection(s, r, d, prefs, rate, d.stretch, publish, cancel, notice);
+        });
+}
+void HunYinQiPanel::timerCallback() {
+    double now = juce::Time::getMillisecondCounterHiRes();
+    player.tick(lastTick ? (now - lastTick) / 1000. : .04, ctx.settings.vuMs);
+    lastTick = now;
+    if (overviewWork.valid() && overviewWork.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            desk.overview = overviewWork.get();
+            if (needsProposal)
+                desk.stretch = proposeStretch(desk.overview, desk.duration, desk.grid);
+        } catch (const std::exception &err) {
+            inform(String::fromUTF8(err.what()));
+        }
+        needsProposal = false;
+    }
+    bool newSection = false;
+    {
+        std::lock_guard lock(updatesMutex);
+        while (!updates.empty() && updates.front().first != generation)
+            updates.pop_front();
+        if (!updates.empty()) {
+            published = updates.front().first;
+            section = std::move(updates.front().second);
+            updates.pop_front();
+    if(auto* t=track(desk.primary);t&&enabled(t->plan["kuanDu"])&&section&&section->monoChanges.count(t->name))
+        for(auto* c:cards)if(c->getName()=="kuanDu")c->kuanDuReading(section->monoChanges.at(t->name));
+            newSection = true;
+        }
+    }
+    if (newSection) {
+        bool complete = !filling();
+        if(cuHun && !section->renderedOverview.empty())desk.overview=section->renderedOverview;
+        if (complete) {
+            bool needs = !desk.started || std::any_of(desk.channels.begin(), desk.channels.end(),
+                                                      [](auto &c) { return c.needsStart; });
+            if (needs && !cuHun) {
+                desk.startFaders(section->levels);
+                put(draft, "hunYinQi", desk.save());
+            }
+            initial = false;
+            inform(section->xiaoGuoQiChuanJieNotice.isNotEmpty()?section->xiaoGuoQiChuanJieNotice:cuHun?"Rendered audio":section->referenceInfo.isNotEmpty()?section->referenceInfo:String("This session"));
+        }
+        if (!initial)
+            sync(false);
+    }
+    if (preparation.valid() && preparation.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            preparation.get();
+        } catch (const std::exception &e) {
+            if (launched == generation) {
+                initial = false;
+                inform(String::fromUTF8(e.what()));
+            }
+        }
+    }
+    if (!needsProposal && !preparation.valid() && launched != generation)
+        startPrepare();
+    shield.setVisible(initial && !memoryPaused);
+    cancel.setVisible(initial);
+    accept.setEnabled(!initial);
+    progressDot.setVisible(!initial && filling());
+    progressDot.setColour(juce::Label::textColourId, ctx.style.red);
+    progressDot.setAlpha((float)(.65 + .35 * std::sin(lastTick / 190.)));
+    play.setEnabled(section && !initial);
+    play.setButtonText((player.playing() ? "■  "_js : "▶  "_js) + timeLabel(player.position()));
+    if (memoryPaused)
+        inform("Preparation paused for available memory");
+    workTick();
+    repaint();
+    master->repaint();
+    overview->repaint();
+    for (auto *s : strips)
+        s->repaint();
+}
+void HunYinQiPanel::togglePlay() {
+    if (player.playing())
+        player.stop();
+    else if (!initial) {
+        auto ok = player.play();
+        if (ok.failed())
+            inform(ok.getErrorMessage());
+    }
+}
+bool HunYinQiPanel::keyPressed(const juce::KeyPress &k) {
+    if (initial)
+        return false;
+    if (rename && rename->hasKeyboardFocus(true))
+        return false;
+    if (k == juce::KeyPress::spaceKey) {
+        togglePlay();
+        return true;
+    }
+    auto code = k.getKeyCode();
+    if (!cuHun && code == 'M') {
+        desk.addPart(overview->isMouseOver() ? overview->cursor : player.position());
+        sync();
+        return true;
+    }
+    if (code >= '1' && code <= '9' && code - '1' < (int)desk.parts.size()) {
+        if(cuHun){player.seek(desk.parts[code-'1'].at);return true;}
+        desk.stretch = desk.stretchAt(desk.parts[code - '1'].at);
+        sync();
+        request();
+        return true;
+    }
+    if (k == juce::KeyPress::escapeKey && menu) {
+        menu.reset();
+        return true;
+    }
+    return false;
+}
+void HunYinQiPanel::layout(Rectangle<int> a) {
+    auto header = Rectangle<int>(getWidth() - std::min(555, getWidth() * 2 / 3) - 18, 20,
+                                 std::min(555, getWidth() * 2 / 3), 35);
+    for (auto *btn : {&loop, &before, &after, &yinLiangPiPei, &play}) {
+        if(!btn->isVisible())continue;
+        int w = btn == &yinLiangPiPei ? 113 : btn == &play ? 104 : std::min(78, header.getWidth());
+        btn->setBounds(header.removeFromLeft(w).reduced(2, 1));
+    }
+    if(cuHun)sendDesk.setBounds(header.removeFromLeft(175));
+    overview->setBounds(a.removeFromTop(std::clamp(a.getHeight() / 7, 65, 120)));
+    a.removeFromTop(7);
+    auto lower = a.removeFromBottom(cuHun?0:std::clamp(a.getHeight() / 3, 110, 245));
+    a.removeFromBottom(7);
+    auto masterBox = a.removeFromRight(std::clamp(getWidth() / 6, 186, 296));
+    master->setBounds(masterBox);
+    viewport.setBounds(a.withTrimmedRight(6));
+    int split = cuHun ? cuHunRowBreak(desk.channels) : strips.size();
+    int count = std::max({1, split, strips.size() - split}), w = std::clamp(viewport.getWidth() / count, 87, 190);
+    for (auto* strip : strips) w = std::max(w, strip->minimumWidth());
+    bool scrolling = w * count > viewport.getWidth();
+    rack.setSize(std::max(viewport.getWidth(), w * count),
+                 std::max(1, viewport.getHeight() - (scrolling ? viewport.getScrollBarThickness() : 0)));
+    for (int i = 0; i < strips.size(); ++i) {
+        bool second = i >= split;
+        int h = rack.getHeight() / (strips.size() > split ? 2 : 1);
+        strips[i]->setBounds((second ? i - split : i) * w, second ? h : 0, w, h);
+    }
+    curve = getWidth() >= 1080 ? lower.removeFromRight(std::clamp(getWidth() / 4, 214, 440)) : Rectangle<int>{};
+    imageBox={};
+    if(auto* t=track(desk.primary);t && t->fxCopy && t->stereoCopy && !cuHun)imageBox=lower.removeFromRight(lower.getWidth()/2).reduced(3);
+    if (response) {
+        response->setVisible(!curve.isEmpty());
+        response->setBounds(curve);
+    }
+    curveSolo.setVisible(!curve.isEmpty() && desk.primary >= 0);
+    curveSolo.setBounds(curve.reduced(6, 2).removeFromTop(21).removeFromRight(50));
+    controls = lower;
+    lower.removeFromTop(23);
+    auto disabled = lower.removeFromBottom(24);
+    int dw = disabled.getWidth() / std::max(1,bypass.size());
+    for (auto *b : bypass)
+        b->setBounds(disabled.removeFromLeft(dw).reduced(2));
+    int visibleCards=0;for(auto* c:cards)if(c->isVisible())++visibleCards;
+    if(auto* t=track(desk.primary);t && t->fxCopy){
+        int w=lower.getWidth()/std::max(1,visibleCards);
+        for(auto* c:cards)if(c->isVisible())c->setBounds(lower.removeFromLeft(w).reduced(2));
+    }else{
+    int zaoYinMenWidth = std::min(lower.getWidth() / 3, 350);
+    int cw = (lower.getWidth() - zaoYinMenWidth) / std::max(1,visibleCards-1);
+    for (auto *c : cards)
+        if(c->isVisible())c->setBounds(lower.removeFromLeft(c->getName() == "zaoYinMen" ? zaoYinMenWidth : cw).reduced(2));
+    }
+    shield.setBounds(getLocalBounds());
+    progressDot.setBounds(getWidth() - 19, getHeight() - 43, 18, 26);
+    waitBox = getLocalBounds().withSizeKeepingCentre(350, 112);
+    cancel.setBounds(waitBox.withSizeKeepingCentre(90, 27).translated(0, 28));
+    showFile.setBounds(std::max(0, getWidth() - 510), getHeight() - 45, 126, 27);
+    if (menu)
+        menu->setBounds(
+            getLocalBounds()
+                .reduced(20)
+                .removeFromRight(std::min(getWidth() - 40, 480))
+                .withSizeKeepingCentre(std::min(getWidth() - 40, 480), std::min(getHeight() - 50, 495)));
+}
+
+void HunYinQiPanel::paint(Graphics &g) {
+    EditorPanel::paint(g);
+    auto *t = track(desk.primary);
+    if (t && !cuHun)
+        caption(g, t->output + "   ·   PROCESS"_js, controls.withHeight(21), ctx.style.ink, 14, true);
+}
+void HunYinQiPanel::paintStereo(Graphics& g){
+    auto a=imageBox;auto& style=ctx.style;box(g,a,style);a.reduce(9,5);
+    caption(g,"FX   /   Correlation",a.removeFromTop(24),style.ink,15,true);
+    auto scope=a.removeFromRight(std::min(a.getWidth()/2,a.getHeight())).reduced(5).toFloat();
+    g.setColour(style.line);g.drawEllipse(scope,1);auto centre=scope.getCentre();g.drawLine(scope.getX(),centre.y,scope.getRight(),centre.y);g.drawLine(centre.x,scope.getY(),centre.x,scope.getBottom());
+    auto* t=track(desk.primary);if(!section||!t)return;
+    double pos=std::max(section->stretch.start,player.position());const HunYinQiBlock* b=nullptr;
+    for(auto& block:section->blocks)if(pos>=block->start && pos<block->start+block->frames/block->rate){b=block.get();break;}
+    if(!b && !section->blocks.empty())b=section->blocks.front().get();if(!b||!b->frames)return;
+    size_t from=std::min((size_t)std::max(0.,(pos-b->start)*b->rate),b->frames-1);
+    auto slice=[&](const Audio& src){Audio out;for(auto& ch:src){auto start=std::min(from,ch.size());out.emplace_back(ch.begin()+start,ch.begin()+std::min(ch.size(),start+2048));}return out;};
+    Audio copy,original;for(auto& stem:b->stems){if(stem.id==t->name)copy=slice(stem.after);if(stem.id==t->parent)original=slice(stem.after);}
+    auto image=stereoImage(copy,enabled(t->plan["kuanDu"])?&original:nullptr,b->rate);
+    caption(g,String(image.correlation,2)+"     Playhead mono "+String(image.monoLoss,1)+" dB",a.removeFromBottom(25),style.muted,12);
+    auto chart=a.toFloat().reduced(3);g.drawHorizontalLine((int)chart.getCentreY(),chart.getX(),chart.getRight());
+    float step=chart.getWidth()/20;for(int i=0;i<(int)image.bands.size();++i){double y=image.bands[i];g.setColour(y>=0?style.accent:style.amber);float h=(float)(y*chart.getHeight()*.48);g.fillRect(chart.getX()+i*step,chart.getCentreY()-std::max(0.f,h),std::max(1.f,step-2),std::max(1.f,std::abs(h)));}
+    double scale=.001;for(size_t i=0;i<image.x.size();++i)scale=std::max(scale,std::hypot(image.x[i],image.y[i]));
+    g.setColour(style.accent);for(size_t i=0;i<image.x.size();++i)g.fillEllipse(centre.x+(float)(image.x[i]/scale)*scope.getWidth()*.46f,centre.y-(float)(image.y[i]/scale)*scope.getHeight()*.46f,2,2);
+}
+void HunYinQiPanel::paintOverChildren(Graphics &g) {
+    if(!imageBox.isEmpty())paintStereo(g);
+    if(section && section->xiaoGuoQiChuanJieNotice.isNotEmpty()){
+        auto a=getLocalBounds().reduced(20,6).removeFromTop(28);g.setColour(ctx.style.panel);g.fillRect(a);
+        caption(g,section->xiaoGuoQiChuanJieNotice,a,ctx.style.red,14,true,Justification::centred);}
+    if (initial) {
+        g.setColour(ctx.style.bg.withAlpha(.76f));
+        g.fillRect(getLocalBounds().withTrimmedBottom(54));
+        box(g, waitBox, ctx.style);
+        caption(g, "Preparing the mixer", waitBox.withHeight(38), ctx.style.ink, 19, true,
+                Justification::centred);
+        caption(g, memoryPaused ? "Waiting for available memory" : "Preparing AFTER and starting faders",
+                waitBox.withTrimmedTop(34).withHeight(24), ctx.style.muted, 13, false, Justification::centred);
+        auto b = cancel.getBounds();
+        g.setColour(ctx.style.raised);
+        g.fillRoundedRectangle(b.toFloat(), 3);
+        caption(g, "Cancel", b, ctx.style.ink, 13, true, Justification::centred);
+    }
+    if (memoryPaused) {
+        auto a = getLocalBounds().reduced(20).withHeight(24);
+        g.setColour(ctx.style.raised);
+        g.fillRect(a);
+        caption(g, "Memory limit · preparation paused. Shorten the stretch or free memory."_js, a, ctx.style.amber,
+                13, true, Justification::centred);
+    }
+}
+void HunYinQiPanel::nameAt(Rectangle<int> bounds, String text, std::function<void(String)> done) {
+    rename = std::make_unique<juce::TextEditor>();
+    addAndMakeVisible(*rename);
+    rename->setBounds(bounds);
+    rename->setText(text, false);
+    rename->selectAll();
+    rename->grabKeyboardFocus();
+    auto self = SafePointer<HunYinQiPanel>(this);
+    rename->onReturnKey = [self, done] {
+        if (self) {
+            auto value = self->rename->getText().trim();
+            juce::MessageManager::callAsync([self, value, done] {
+                if (self) {
+                    self->rename.reset();
+                    done(value);
+                }
+            });
+        }
+    };
+    rename->onEscapeKey = [self] {
+        juce::MessageManager::callAsync([self] {
+            if (self)
+                self->rename.reset();
+        });
+    };
+}
+void HunYinQiPanel::trackMenu(int i) {
+    if(cuHun)return;
+    auto *t = track(i);
+    if (!t)
+        return;
+    auto self = SafePointer<HunYinQiPanel>(this);
+    auto id = t->sourceName(), partner = t->partner;
+    juce::PopupMenu m;
+    for(bool fx:{false,true})for(bool stereo:{true,false})m.addItem(String(fx?"FX ":"Duplicate ")+(stereo?"stereo":"mono"),[self,i,fx,stereo]{
+        if(!self)return;auto* t=self->track(i);if(!t)return;auto saved=self->desk.save();put(self->draft,"hunYinQi",saved);
+        self->review.mix=saved;addCopy(self->draft,self->review,*t,fx,stereo);self->refreshReview();
+    });
+    m.addItem(t->parent.isEmpty()?"Remove track":"Remove this copy",[self,key=t->name]{if(self){self->write(key,"removed",true);self->refreshReview();}});
+    juce::PopupMenu restore;
+    for(auto& tr:review.tracks)if(tr.removed)restore.addItem(tr.copyTag.isEmpty()?tr.name:tr.output,[self,key=tr.name]{if(self){self->write(key,"removed",false);self->refreshReview();}});
+    if(restore.getNumItems())m.addSubMenu("Restore removed track",restore);
+    m.addSeparator();
+    m.addItem("Rename…"_js, [self, i] {
+        if (self && i < self->strips.size())
+            self->strips[i]->renameTape();
+    });
+    m.addSubMenu("Change type", typeMenu(t->classification, [self, id, partner](int type, String version) {
+                     if (self) {
+                         for (auto &name : StringArray{id, partner})
+                             if (name.isNotEmpty()) {
+                                 self->write(name, "type", types()[type].name);
+                                 self->write(name, "version", version);
+                             }
+                         self->refreshReview();
+                     }
+                 }));
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(strips[i]).withMousePosition());
+}
+void HunYinQiPanel::quChuJingYinDetails(Page page) {
+    auto *t = track(desk.primary);
+    if (!t)
+        return;
+    auto c = ctx;
+    c.review = review;
+    c.state = draft.clone();
+    c.selected = t->name;
+    c.commit = [self = SafePointer<HunYinQiPanel>(this),page](const var &base, const var &edited) {
+        if (!self)
+            return false;
+        if (juce::JSON::toString(base["dengHuaQiSource"]) != juce::JSON::toString(edited["dengHuaQiSource"]))
+            put(self->draft, "dengHuaQiSource", edited["dengHuaQiSource"].clone());
+        auto tracks = self->review.tracks;
+        for (const auto &t : tracks)
+            for (auto key : {"quChuJingYin", "duiQi", "hpf", "lpf", "dengHuaQi", "xiaoFengQi","tiaoPingQi","xiaoGuoQiChuanJie","kuanDu"}) {
+                auto u = edited.getProperty(t.name, {})[key];
+                if (juce::JSON::toString(u) != juce::JSON::toString(base.getProperty(t.name, {})[key]))
+                    self->modify(t.name, key, u);
+            }
+        return true;
+    };
+    auto content = makeEditor(c, page);
+    content->setLookAndFeel(&ctx.style);
+    quChuJingYinEditor = std::make_unique<EditorWindow>(std::move(content), ctx.settings, page,
+                                                 [self = SafePointer<HunYinQiPanel>(this)] {
+                                                     if (self)
+                                                         self->quChuJingYinEditor.reset();
+                                                 });
+}
+void HunYinQiPanel::chooseRef() {
+    chooser = std::make_unique<juce::FileChooser>(displayText("Choose reference mix"), ctx.session.trackRoot,
+                                                  "*.wav;*.flac;*.aif;*.aiff;*.mp3;*.ogg");
+    auto self = SafePointer<HunYinQiPanel>(this);
+    chooser->launchAsync(
+        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [self](const auto &fc) {
+            if (!self || !fc.getResult().existsAsFile())
+                return;
+            juce::AudioFormatManager formats;
+            formats.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(fc.getResult()));
+            if (!reader) {
+                self->inform("Cannot decode reference");
+                return;
+            }
+            self->desk.reference = fc.getResult().getFullPathName();self->referenceEdited=true;
+            self->monitor.ref = true;
+            self->refMatched = false;
+            self->sync();
+            self->request();
+        });
+}
+void HunYinQiPanel::refMenu() {
+    juce::PopupMenu menu;
+    auto self = SafePointer<HunYinQiPanel>(this);
+    menu.addItem("Hear reference at original level",true,realReference,[self]{
+        if(self){self->realReference=!self->realReference;++self->refRevision;self->sync(false);}
+    });
+    menu.addItem("Choose reference…"_js, [self] {
+        if (self)
+            self->chooseRef();
+    });
+    menu.addItem("Session reference", [self] {
+        if (self) {
+            self->desk.reference.clear();self->referenceEdited=true;
+            self->refMatched = false;
+            self->sync();
+            self->request();
+        }
+    });
+    menu.addItem("Remove reference", [self] {
+        if (self) {
+            self->desk.reference = "-";self->referenceEdited=true;
+            self->monitor.ref = false;
+            self->sync();
+            self->request();
+        }
+    });
+    menu.showMenuAsync(juce::PopupMenu::Options().withMousePosition());
+}
+} // namespace qianzou::ui

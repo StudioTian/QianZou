@@ -1,0 +1,420 @@
+#include "core/TiaoPingQi.h"
+#include "core/RenderMedia.h"
+#include <iostream>
+#include <numbers>
+#include <random>
+using namespace qianzou;
+int projectTests(const File&,const Session&,Review,const Settings&);
+namespace {
+constexpr int sr = 16000;
+constexpr double tau = 2 * std::numbers::pi;
+using Signal = std::vector<double>;
+void wave(const File &f, const Signal &x) {
+    std::unique_ptr<juce::OutputStream> out = f.createOutputStream();
+    auto writer = juce::WavAudioFormat().createWriterFor(
+        out, juce::AudioFormatWriterOptions().withSampleRate(sr).withNumChannels(1).withBitsPerSample(24));
+    std::vector<float> pcm;
+    pcm.reserve(x.size());
+    for (auto s : x)
+        pcm.push_back((float)s);
+    const float *p[]{pcm.data()};
+    if (!writer || !writer->writeFromFloatArrays(p, 1, (int)x.size()))
+        throw std::runtime_error("M6 fixture write");
+}
+double difference(const Signal &a, const Signal &b, size_t shift = 0) {
+    if (b.size() != a.size() + shift)
+        return 100.;
+    double peak = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        peak = std::max(peak, std::abs(a[i] - b[i + shift]));
+    return peak;
+}
+var rowFor(const var &manifest, String name) {
+    auto rows = manifest["outputs"];
+    for (int i = 0; i < rows.size(); ++i)
+        if (rows[i]["original"].toString() == name)
+            return rows[i];
+    return {};
+}
+Signal read(const File &f) {
+    double rate = 0;
+    return readAudio(f, rate).at(0);
+}
+std::vector<std::tuple<int, double, int>> notes(const File &f) {
+    auto stream = f.createInputStream();
+    juce::MidiFile midi;
+    if (!stream || !midi.readFrom(*stream))
+        throw std::runtime_error("M6 MIDI read");
+    midi.convertTimestampTicksToSeconds();
+    std::vector<std::tuple<int, double, int>> out;
+    for (auto e : *midi.getTrack(0))
+        if (e->message.isNoteOn() && e->message.getChannel() == 10)
+            out.emplace_back(e->message.getNoteNumber(), e->message.getTimeStamp(), e->message.getVelocity());
+    return out;
+}
+} // namespace
+int finishTests(const File &root) {
+    int count = 0;
+    auto check = [&](bool ok, String msg) {
+        if (!ok)
+            throw std::runtime_error(("M6: " + msg).toStdString());
+        ++count;
+    };
+    const size_t frames = sr * 4;
+    Signal voice(frames), beat(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        double sec = i / (double)sr, age = std::fmod(sec, 1.);
+        if (age >= .1 && age < .65)
+            voice[i] = std::pow(10., ((int)sec % 2 ? -18. : -6.) / 20.) * std::sin(tau * 250 * sec);
+    }
+    auto v = tiaoPingQiSettings("Firm");
+    auto ride = levelRide(vocalLevels({voice}, sr), .02, v);
+    Audio printed{voice};
+    applyRide(printed, sr, ride.points);
+    auto final = levelRide(vocalLevels(printed, sr), .02, v);
+    check(ride.phrases.size() == 4 && ride.beforeSpread > 11 && final.beforeSpread < 1.,
+          "phrase riding narrows a 12 dB spread");
+    auto phraseEdit=object(),manual=object();put(phraseEdit,"db",6.);put(phraseEdit,"strength",100.);
+    put(manual,"p0",phraseEdit);auto adjusted=v.clone();put(adjusted,"manual",manual);put(adjusted,"up",50.);
+    check(std::abs(levelRide(vocalLevels({voice},sr),.02,adjusted).phrases.front().db-3.)<.001,"hand-set phrase follows the Up control");
+    Signal stepped(sr);
+    for (int i = 0; i < sr; ++i)
+        stepped[i] = (i < sr / 3 || i > 2 * sr / 3 ? .4 : .1) * std::sin(tau * 250 * i / sr);
+    put(v, "phrases", false);
+    auto words = levelRide(vocalLevels({stepped}, sr), .02, v);
+    Audio even{stepped};
+    applyRide(even, sr, words.points);
+    check(!words.words.empty() && std::abs(even[0][sr / 2 + 16]) > 2.3 * std::abs(stepped[sr / 2 + 16]),
+          "word ride lifts a quiet interior word");
+    put(v, "words", false);
+    auto off = levelRide(vocalLevels({voice}, sr), .02, v);
+    Audio untouched{voice};
+    applyRide(untouched, sr, off.points);
+    check(off.points.empty() && untouched[0] == voice, "disabled gain layers are bit-identical");
+    for (auto [at, level] : {std::pair{.125, .28}, {.625, .52}, {1.125, .9}}) {
+        int onset = juce::roundToInt(sr * at);
+        for (int j = 0; j < sr / 12; ++j)
+            beat[onset + j] = level * std::exp(-75. * j / sr) * std::cos(tau * 82 * j / sr);
+    }
+    for (auto kind : {"Kick", "Snare", "Tom"}) {
+        auto hits = drumHits({beat}, sr, kind);
+        check(hits.size() == 3, String(kind) + " hit count");
+        for (int j = 0; j < 3; ++j) {
+            check(std::abs(hits[j].frame / (double)sr - (.125 + .5 * j)) < .001, "sample-refined onset");
+            if (j)
+                check(hits[j].velocity > hits[j - 1].velocity, "velocity follows attack strength");
+        }
+        check(drumNote(kind, 0) == (String(kind) == "Kick"    ? 35
+                                    : String(kind) == "Snare" ? 38
+                                                              : 50),
+              "channel 10 note map");
+    }
+    auto m = object();
+    put(m, "fixed", true);
+    put(m, "bpm", 120.);
+    put(m, "measuredFixed", true);
+    put(m, "measuredBpm", 120.);
+    put(m, "downbeat", .125);
+    auto lead = leadFrames(m, sr, true);
+    check(lead == 30000, "first downbeat on a four-beat boundary");
+    auto ticks = beatFrames(m, sr, frames + lead, lead, true);
+    check(ticks.size() > 4 && ticks[0] == 0 && ticks[4] == lead + sr / 8, "count-in from project start");
+    for (size_t i = 1; i < ticks.size(); ++i)
+        check(ticks[i] - ticks[i - 1] == sr / 2, "equal beat spacing");
+    auto eligibility = m.clone();
+    for (auto bpm : {60., 120., 240., 110.}) {
+        put(eligibility, "bpm", bpm);
+        check(clickAvailable(eligibility) == (bpm != 110.), "click only for measured pulse or half/double");
+    }
+    put(eligibility, "measuredFixed", false);
+    check(!clickAvailable(eligibility) && renderGrid(eligibility).bpm == 120,
+          "variable pulse uses average grid with no click");
+    put(eligibility, "measuredBpm", 0.);
+    check(leadFrames(eligibility, sr, true) == 0, "no measured pulse gives no padding");
+    auto withMap = m.clone();
+    put(withMap, "changes", juce::Array<var>{object()});
+    check(!clickAvailable(withMap) && leadFrames(withMap, sr, true) == 0, "Notes changes preserve song time");
+    auto dir = root.getChildFile("M6 session");
+    dir.createDirectory();
+    auto home = root.getChildFile("M6 home");
+    Settings settings;
+    settings.home = home;
+    settings.cache = home.getChildFile("cache");
+    Session session;
+    session.source = session.trackRoot = dir;
+    auto detected = object();
+    put(detected, "bpm", 120.);
+    put(detected, "fixed", true);
+    put(detected, "downbeat", .125);
+    session.musicalAnalysis = object();
+    put(session.musicalAnalysis, "detected", detected);
+    auto state = object(), opts = object();
+    put(opts, "preset", presetData("As recorded"));
+    put(state, "sessionOptions", opts);
+    std::map<String, var> data;
+    auto add = [&](String name, const Signal &x) {
+        auto f = dir.getChildFile(name);
+        wave(f, x);
+        session.tracks.add(name);
+        data[name] = analyse(f, settings.cache);
+        auto e = object();
+        put(e, "hunYinQi", true);
+        if (name == "Ldvox.wav") {
+            auto op = tiaoPingQiSettings("Firm");
+            put(op, "enabled", true);
+            put(e, "tiaoPingQi", op);
+        }
+        put(state, name, e);
+    };
+    add("Ldvox.wav", voice);
+    add("Kick In.wav", beat);
+    auto r = review(session, data, {}, state);
+    auto vocal = std::find_if(r.tracks.begin(), r.tracks.end(), [](auto &t) { return t.name == "Ldvox.wav"; });
+    check(vocal != r.tracks.end() && enabled(vocal->plan["tiaoPingQi"]), "track-specific leveler");
+    check(std::any_of(vocal->warnings.begin(), vocal->warnings.end(),
+                      [](auto &w) { return w.name == "Dynamics" && w.checked && w.severity == Warning::grey; }),
+          "Dynamics turns grey after correction");
+    auto bypassState = state.clone();
+    auto u = bypassState.getProperty(vocal->name, {})["tiaoPingQi"];
+    put(u, "enabled", false);
+    auto bypassReview = review(session, data, {}, bypassState);
+    auto bypassTrack = std::find_if(bypassReview.tracks.begin(), bypassReview.tracks.end(),
+                                    [](auto &t) { return t.name == "Ldvox.wav"; });
+    auto bypass = tiaoPingQiAudition(session, bypassReview, *bypassTrack, settings);
+    check(bypass.sound.before == bypass.sound.after, "bypassed processor is transparent");
+    auto noteState = state.clone();
+    auto n = object();
+    put(n, "message", "Tempo 134 bpm");
+    put(noteState, "notes", n);
+    auto mismatch = review(session, data, {}, noteState);
+    check(std::any_of(mismatch.warnings.begin(), mismatch.warnings.end(),
+                      [](auto &w) { return w.name == "Notes tempo"; }),
+          "warn about Notes tempo discrepancy");
+    put(n, "message", "Tempo 60 bpm");
+    check(!(bool)musicalDecisions(session.musicalAnalysis, noteState)["tempoMismatch"],
+          "Notes half-time accepted");
+    auto marker = object();
+    put(marker, "at", 1.25);
+    put(marker, "name", "Middle");
+    put(r.music, "markers", juce::Array<var>{marker});
+    RenderOptions render;
+    render.destination = root.getChildFile("M6 exports");
+    render.click = true;
+    render.spikes = true;
+    render.snapToGrid = true;
+    auto folder = renderSession(session, r, settings, render).folder,
+         report = folder.getChildFile("Report/report.json");
+    auto manifest = juce::JSON::parse(report);
+    auto vocalRow = rowFor(manifest, "Ldvox.wav"), kickRow = rowFor(manifest, "Kick In.wav");
+    auto dry = read(folder.getChildFile(vocalRow["path"].toString()));
+    auto points = readEnvelope(vocalRow["levelEnvelope"]);
+    check(points.size() >= 6, "editable DAW envelope serialized");
+    check(dry.size() == frames + lead, "padded WAV length");
+    check(std::all_of(dry.begin(), dry.begin() + lead, [](double x) { return x == 0; }), "WAV lead-in silent");
+    auto kick = read(folder.getChildFile(kickRow["path"].toString())),
+         spikes = read(folder.getChildFile("Audio/Kick spikes.wav")),
+         click = read(folder.getChildFile("Reference/Click.wav"));
+    size_t firstHit = lead + sr / 8;
+    check(kick[firstHit] > .1 && spikes[firstHit] > .1 && click[firstHit] > .1 && click.front() > .1,
+          "WAV, spikes and click share the padded attack sample");
+    auto midi = notes(folder.getChildFile("Drum MIDI/Kick MIDI.mid"));
+    check(midi.size() == 3 && std::get<0>(midi[0]) == 35 && std::abs(std::get<1>(midi[0]) * sr - firstHit) < 1.,
+          "MIDI attack aligns to padded audio");
+    juce::MemoryBlock bytes;
+    folder.getChildFile(kickRow["path"].toString()).loadFileAsData(bytes);
+    std::string_view raw(static_cast<const char *>(bytes.getData()), bytes.getSize());
+    check(raw.find("lead-in 1.875000 s") != raw.npos && (double)manifest["gridLeadInSeconds"] == 1.875,
+          "BWF and report lead-in");
+    auto project = folder.getChildFile(manifest["project"].toString());
+    auto rpp = project.loadFileAsString();
+    check(rpp.contains("MARKER 1 3.125000000") && rpp.contains("POSITION 3.125000000") &&
+              rpp.contains("LENGTH 3.125000000"),
+          "part and adjacent items at identical padded time");
+    check(rpp.contains("SOFFS 3.125000000") && rpp.contains("FADEIN 1 0.000000000") && rpp.contains("<VOLENV") &&
+              rpp.contains("<SOURCE MIDI"),
+          "split source offsets, gain envelope and inline MIDI");
+    double itemStart = 0, pointError = 0;
+    int envelopeLines = 0;
+    bool inEnvelope = false;
+    for (auto line : StringArray::fromLines(rpp)) {
+        line = line.trim();
+        auto fields = StringArray::fromTokens(line, " ", "");
+        if (line.startsWith("POSITION "))
+            itemStart = fields[1].getDoubleValue();
+        else if (line == "<VOLENV")
+            inEnvelope = true;
+        else if (line == ">")
+            inEnvelope = false;
+        else if (inEnvelope && line.startsWith("PT ")) {
+            auto at = itemStart + fields[1].getDoubleValue();
+            ++envelopeLines;
+            pointError = std::max(
+                pointError, std::abs(20 * std::log10(fields[2].getDoubleValue() / envelopeGain(points, at))));
+        }
+    }
+    check(envelopeLines >= (int)points.size() && pointError < .01,
+          "Reaper item-local envelope points equal printed gain through part split");
+    auto editor = tiaoPingQiAudition(session, r, *vocal, settings);
+    for (auto p : editor.ride.points)
+        check(std::abs(20 * std::log10(envelopeGain(points, p.at + lead / (double)sr) / p.gain)) < .01,
+              "export gain equals pencil gain at envelope point");
+    Audio composed{dry};
+    applyRide(composed, sr, points);
+    std::shared_ptr<const HunYinQiSection> cuHunSection;
+    prepareCuHunSection(folder, manifest, [&](auto s) { cuHunSection = s; }, {}, {});
+    auto renderedTracks = cuHunTracks(manifest, r);
+    auto desk = cuHunDesk(renderedTracks, manifest, {});
+    check(desk.channels.size() == 2 && desk.stretch.length == dry.size() / (double)sr, "whole rendered desk");
+    auto trial = manifest.clone(), hunYinQiButton = object(), channelsById = object(), editedChannel = object();
+    put(editedChannel, "db", -8.);
+    put(editedChannel, "pan", -.30);
+    put(channelsById, vocal->name, editedChannel);
+    put(hunYinQiButton, "channels", channelsById);
+    put(trial, "desk", hunYinQiButton);
+    auto fromMini = cuHunDesk(renderedTracks, trial, {});
+    HunYinQiDesk defaults(renderedTracks, {});
+    std::map<String, double> outputLevels;
+    for (auto &t : renderedTracks.tracks)
+        outputLevels[t.name] = t.data["rms"];
+    defaults.startFaders(outputLevels);
+    for (size_t i = 0; i < fromMini.channels.size(); ++i) {
+        auto &c = fromMini.channels[i];
+        check(c.id == vocal->name ? (c.db == -8. && c.pan == -.3) : c.db == defaults.channels[i].db,
+              "Rough mix recalls Mixer or uses measured start rule");
+    }
+    Ride labels;
+    labels.phrases = {{0, 1, -20, 0}, {1, 2, -12, 3}};
+    labels.words = {{1, 2, -10, -2}};
+    check(labels.counts() == "1 phrase, 1 word ride" && labels.summary().startsWith(labels.counts()),
+          "one count for Leveler header and footer");
+    Signal audible;
+    for (auto &block : cuHunSection->blocks)
+        for (auto &stem : block->stems)
+            if (stem.id == vocal->name)
+                audible.insert(audible.end(), stem.after[0].begin(), stem.after[0].end());
+    check(difference(audible, composed[0]) < 1.e-8, "rough desk reads dry render with take automation");
+    auto channel =
+        std::find_if(desk.channels.begin(), desk.channels.end(), [&](auto &c) { return c.id == vocal->name; });
+    channel->mute = true;
+    channel->db = -4;
+    channel->pan = .37;
+    desk.master = -2;
+    auto mix = cuHunState(desk);
+    auto restored = cuHunDesk(renderedTracks, manifest, mix);
+    check(std::any_of(restored.channels.begin(), restored.channels.end(),
+                      [&](auto &c) { return c.id == vocal->name && c.mute && c.pan == .37 && c.db == -4; }) &&
+              restored.master == -2,
+          "rough mute, pan, fader and master round-trip");
+    rpp = rpp.replaceFirstOccurrenceOf("<ITEM", "CUSTOMCOLOR 198392\n    <ITEM\n      VOLPAN 0.234567 0.456789",
+                                       false);
+    project.replaceWithText(rpp, false, false, nullptr);
+    String error;
+    check(sendCuHun(folder, mix, error), "send mix: " + error);
+    rpp = project.loadFileAsString();
+    check(rpp.contains("CUSTOMCOLOR 198392") && rpp.contains("VOLPAN 0.234567 0.456789") &&
+              rpp.contains("0.370000") && rpp.contains("MUTESOLO 1 0"),
+          "send preserves unrelated REAPER edit and sets channel values");
+    render.levelEnvelope = false;
+    render.destination = root.getChildFile("M6 printed");
+    auto printedFolder = renderSession(session, r, settings, render).folder;
+    auto wav = read(printedFolder.getChildFile(vocalRow["path"].toString()));
+    check(difference(wav, composed[0]) < 1.e-6, "printed samples equal take envelope playback");
+    auto previewed = preview(session, r, *vocal, settings);
+    auto stems = renderMixGroup(session, r, *vocal, settings, sr, {});
+    check(difference(previewed.after[0], wav, lead) < 1.e-6 && difference(stems[0].after[0], wav, lead) < 1.e-6,
+          "render, preview, Mixer leveler parity");
+    std::vector<HunYinQiChannel> channels(16);
+    for (size_t i = 0; i < channels.size(); ++i)
+        channels[i].family = i < 11 ? "Drums and percussion" : "Vocals";
+    check(cuHunRowBreak(channels) == 11, "two rows keep entire drum kit together");
+    Signal sum(sr * 6), ref;
+    std::mt19937 eng(16);
+    std::uniform_real_distribution<double> noise(-1, 1);
+    size_t delay = juce::roundToInt(.1234 * sr);
+    ref.resize(sum.size() + delay);
+    for (size_t i = 0; i < sum.size(); ++i) {
+        double t = i / (double)sr;
+        sum[i] = noise(eng) * (.07 + .35 * std::pow(std::sin(7 * t + t * t), 8));
+        ref[i + delay] = .4 * sum[i];
+    }
+    auto timing = compareReference(sum, ref, sr);
+    check(timing.agreed >= 3 && std::abs(timing.offset - .1234) < .001, "reference aligned within 1 ms");
+    auto rf = dir.getChildFile("Reference.wav");
+    wave(rf, ref);
+    auto aligned = alignedReference(rf, sr, sum.size(), timing.offset);
+    double before = measure({sum}, sr).integrated, after = measure(aligned, sr).integrated;
+    double gain = std::pow(10., (before - after) / 20.);
+    for (auto &x : aligned[0])
+        x *= gain;
+    check(difference(sum, aligned[0]) < 1.e-5, "aligned loudness-matched reference reproduces sum");
+    auto block = std::make_shared<HunYinQiBlock>();
+    block->rate = sr;
+    block->frames = sum.size();
+    block->stems.push_back({vocal->name, {}, {sum}, {}});
+    block->reference = {alignedReference(rf, sr, sum.size(), timing.offset)[0]};
+    HunYinQiSection scene;
+    scene.rate = sr;
+    scene.ready = sum.size();
+    scene.blocks = {block};
+    HunYinQiDesk matchDesk(r, {});
+    for (auto &c : matchDesk.channels) {
+        c.db = 0;
+        c.pan = -1;
+    }
+    auto yinLiangPiPeiGain = referenceMatch(scene, matchDesk, -3);
+    check(std::abs(powerDb(yinLiangPiPeiGain * yinLiangPiPeiGain) - (-20 * std::log10(.4) - 3.0103)) < .04,
+          "desk reference uses whole-song integrated loudness, including mono panning");
+    Session refSession;
+    refSession.source = refSession.trackRoot = root.getChildFile("Offset song");
+    refSession.source.createDirectory();
+    wave(refSession.source.getChildFile("Synth.wav"), sum);
+    refSession.tracks.add("Synth.wav");
+    refSession.references.add("Ref.wav");
+    wave(refSession.source.getChildFile("Ref.wav"), ref);
+    refSession.musicalAnalysis = session.musicalAnalysis;
+    auto rr =
+        review(refSession, {{"Synth.wav", analyse(refSession.source.getChildFile("Synth.wav"), settings.cache)}},
+               {}, state);
+    auto refOptions = render;
+    refOptions.drumMidi = refOptions.spikes = false;
+    auto refFolder = renderSession(refSession, rr, settings, refOptions).folder;
+    auto rm = juce::JSON::parse(refFolder.getChildFile("Report/report.json"));
+    auto refPath = rm["referencePath"].toString();
+    auto delivered = read(refFolder.getChildFile(refPath));
+    check(refPath.startsWith("Reference/") &&
+              refFolder.getChildFile("Reference/Original/Ref.wav")
+                  .hasIdenticalContentTo(refSession.source.getChildFile("Ref.wav")),
+          "render retains aligned reference and its original");
+    check(std::abs((double)rm["referenceOffset"] - .1234) < .001 && delivered.size() == sum.size() + lead &&
+              std::all_of(delivered.begin(), delivered.begin() + lead, [](double x) { return x == 0.; }),
+          "aligned REF shares the session lead-in");
+    std::shared_ptr<const HunYinQiSection> refDesk;
+    prepareCuHunSection(refFolder, rm, [&](auto s) { refDesk = s; }, {}, {});
+    check(refDesk && !refDesk->blocks[0]->reference.empty() &&
+              refDesk->blocks[0]->reference[0][lead + 10] == delivered[lead + 10],
+          "rough monitor reads the reference WAV from the render");
+    auto e = object();
+    put(e, "enabled", false);
+    Track dbl = *vocal;
+    dbl.name = "Lead Dbl.wav";
+    dbl.plan = vocal->plan.clone();
+    put(dbl.plan, "levelGuide", vocal->name);
+    auto linked = r;
+    linked.tracks.push_back(dbl);
+    auto linkedState = state.clone();
+    editTiaoPingQi(linkedState, linked, *vocal, e);
+    check(linkedState.getProperty(dbl.name, {})["tiaoPingQi"].hasProperty("enabled") &&
+              !(bool)linkedState.getProperty(dbl.name, {})["tiaoPingQi"]["enabled"],
+          "bypass follows the vocal double");
+    for (auto [type, note] : {std::pair{"Snare", 38}, {"Tom", 50}}) {
+        auto f = root.getChildFile(String(type) + ".mid");
+        writeDrumMidi(f, drumHits({beat}, sr, type), drumNote(type, 0), sr, lead, renderGrid(m));
+        auto events = notes(f);
+        check(events.size() == 3 && std::get<0>(events[0]) == note &&
+                  std::abs(std::get<1>(events[2]) - 3.) < .001 && std::get<2>(events[0]) < std::get<2>(events[2]),
+              String(type) + " MIDI readback");
+    }
+    std::cout << "Leveler, print/envelope parity, drum assets, grid and rough desk: " << count
+              << " checks passed\n";
+    return count + projectTests(root,session,r,settings);
+}

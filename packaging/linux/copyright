@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: QianZou
+Source: https://github.com/StudioTian/QianZou
+
+Files: *
+Copyright: 2026 StudioTian
+License: AGPL-3.0-or-later
+ The complete licence accompanies this package in /usr/share/doc/qianzou/LICENSE.
+ See NOTICES.txt in the same directory for third-party notices.

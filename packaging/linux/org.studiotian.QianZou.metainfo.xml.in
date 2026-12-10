@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.studiotian.QianZou</id>
+  <name>QianZou</name>
+  <name xml:lang="zh-Hant">前奏</name>
+  <summary>Prepare multitrack recordings for a DAW</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <description><p>Analyse recording sessions, review track processing and export audio and DAW projects.</p></description>
+  <launchable type="desktop-id">org.studiotian.QianZou.desktop</launchable>
+  <url type="homepage">https://github.com/StudioTian/QianZou</url>
+  <releases><release version="@QIANZOU_VERSION@" date="@release_date@"/></releases>
+</component>

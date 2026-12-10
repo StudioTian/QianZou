@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=@QIANZOU_DISPLAY_NAME@
+Name[zh_TW]=前奏（@QIANZOU_DISPLAY_NAME@）
+Comment=Prepare multitrack sessions for a DAW
+Exec=QianZou
+Icon=org.studiotian.QianZou
+Terminal=false
+Categories=AudioVideo;Audio;
+X-AppImage-Version=@QIANZOU_VERSION@

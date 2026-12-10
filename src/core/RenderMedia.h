@@ -1,0 +1,35 @@
+#pragma once
+#include "HunYinQi.h"
+namespace qianzou {
+struct DrumHit {
+    int64_t frame;
+    int velocity;
+    bool doubtful = false;
+};
+std::vector<DrumHit> drumHits(const Audio &, double rate, const String &type);
+int drumNote(const String &type, int tomIndex);
+void writeDrumMidi(const File &, const std::vector<DrumHit> &, int note, double rate, size_t lead,
+                   const BeatGrid &);
+Audio tickAudio(size_t length, int rate, const std::vector<int64_t> &frames, bool spike);
+bool relatedTempo(double measured, double proposed);
+bool clickAvailable(const var &music);
+BeatGrid renderGrid(const var &music);
+size_t leadFrames(const var &, int rate, bool snap);
+std::vector<int64_t> beatFrames(const var &, int rate, size_t length, size_t lead, bool snap);
+struct RefTiming {
+    double offset = 0;
+    int agreed = 0, tested = 0;
+    String description() const;
+}; // reference read time = session time + offset
+RefTiming compareReference(const std::vector<double> &sum, const std::vector<double> &reference, double rate);
+RefTiming referenceTiming(const Session &, const Review &, const Settings &, const File &, const Cancel & = {});
+Audio alignedReference(const File &, int rate, size_t length, double offset);
+Review cuHunTracks(const var &manifest, const Review &session);
+HunYinQiDesk cuHunDesk(const Review &, const var &manifest, const var &saved);
+var cuHunState(const HunYinQiDesk &);
+void prepareCuHunSection(const File &, const var &, const SectionUpdate &, const Cancel &,
+                         std::function<void(bool)>, String referenceChoice = {}, const Settings * = nullptr);
+int cuHunRowBreak(const std::vector<HunYinQiChannel> &);
+File renderedFolder(const Session &, const var &state);
+bool sendCuHun(const File &folder, const var &mix, String &error);
+} // namespace qianzou

@@ -1,0 +1,16 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "release", "hidden": true, "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_INSTALL_PREFIX": "/usr" }
+    },
+    { "name": "windows-x64", "inherits": "release", "binaryDir": "${sourceDir}/build", "cacheVariables": {"CMAKE_INSTALL_PREFIX": null}, "architecture": {"value":"x64","strategy":"external"} },
+    { "name": "windows-arm64", "inherits": "release", "architecture": {"value":"ARM64","strategy":"external"}, "cacheVariables": {"CMAKE_INSTALL_PREFIX": null} },
+    { "name": "macos-arm64", "inherits": "release", "cacheVariables": {"CMAKE_OSX_ARCHITECTURES":"arm64","CMAKE_OSX_DEPLOYMENT_TARGET":"11.0"} },
+    { "name": "macos-x64", "inherits": "release", "cacheVariables": {"CMAKE_OSX_ARCHITECTURES":"x86_64","CMAKE_OSX_DEPLOYMENT_TARGET":"11.0"} },
+    { "name": "linux-x64", "inherits": "release" },
+    { "name": "linux-arm64", "inherits": "release" }
+  ]
+}

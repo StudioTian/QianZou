@@ -1,0 +1,123 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release (e.g. v0.1.0-alpha.1)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version=$(cmake -P cmake/Version.cmake)
+          [[ "$TAG" == "v$version" ]] || { echo "Tag must be v$version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  package:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-latest, os: windows, arch: x64}
+          - {runner: windows-11-arm, os: windows, arch: arm64}
+          - {runner: macos-latest, os: macos, arch: arm64}
+          - {runner: macos-latest, os: macos, arch: x64}
+          - {runner: ubuntu-22.04, os: linux, arch: x64}
+          - {runner: ubuntu-22.04-arm, os: linux, arch: arm64}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: ./.github/actions/native-build
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Windows ZIP and Inno Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if (!(Get-Command iscc.exe -ErrorAction SilentlyContinue) -and
+              !(Test-Path "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe") -and
+              !(Test-Path "$env:LOCALAPPDATA/Programs/Inno Setup 6/ISCC.exe")) {
+            choco install innosetup --version=6.4.3 --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          ./package.ps1 -Arch $env:ARCH -SkipBuild -RequireInstaller
+      - name: macOS ZIP and disk image
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.arch }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash scripts/package-macos.sh "$ARCH"
+      - name: Linux AppImage, Debian and RPM packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y rpm dpkg-dev patchelf desktop-file-utils
+          binary="linuxdeploy-$(uname -m).AppImage"
+          curl --fail --location --retry 3 "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/$binary" -o "$RUNNER_TEMP/linuxdeploy"
+          chmod +x "$RUNNER_TEMP/linuxdeploy"
+          PATH="$RUNNER_TEMP:$PATH" bash scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QianZou-${{ needs.version.outputs.version }}-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            dist/*-portable.zip
+            dist/*-portable.AppImage
+            dist/*-setup.exe
+            dist/*-setup.dmg
+            dist/*-setup.deb
+            dist/*-setup.rpm
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    needs: [version, package]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python3 scripts/check-release.py "$VERSION" dist
+          awk '/<!-- alpha-notes -->/{p=1;next} /<!-- end-alpha-notes -->/{p=0} p' README.md > "$RUNNER_TEMP/release-notes.md"
+          flags=()
+          if [[ "$VERSION" =~ -(alpha|beta|rc)\. ]]; then flags+=(--prerelease); else : > "$RUNNER_TEMP/release-notes.md"; fi
+          gh release create "v$VERSION" --verify-tag --title "QianZou $VERSION" --generate-notes \
+            --notes-file "$RUNNER_TEMP/release-notes.md" "${flags[@]}" dist/*

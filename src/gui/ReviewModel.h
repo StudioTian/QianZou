@@ -1,0 +1,279 @@
+#pragma once
+#include "core/Music.h"
+#include "core/Core.h"
+#include "core/Locale.h"
+#include "core/Yamnet.h"
+#include <deque>
+
+namespace qianzou::ui {
+enum Column {
+    number = 1,
+    filename,
+    instrument,
+    hunYinQi,
+    channels,
+    peak,
+    level,
+    warnings,
+    format,
+    duration,
+    samplePeak,
+    activeRms,
+    lufs,
+    activity,
+    gaps,
+    plan,
+    gain,
+    hpf,
+    lpf,
+    zaoYinMen,
+    dengHuaQi,
+    quChuJingYin,
+    xiaoFengQi,
+    tiaoPingQi,
+    polarity,
+    duiQi,
+    hum,
+    dc,
+    chain,
+    output,
+    outLevel
+};
+struct ColumnInfo {
+    Column id;
+    String name;
+    int width;
+    bool shown;
+};
+inline const ColumnInfo columns[]{{number, "#", 54, true},
+                                      {filename, "Track", 174, true},
+                                      {instrument, "Type", 165, true},
+                                      {hunYinQi, "Mixer", 60, true},
+                                      {channels, "Channels", 106, true},
+                                      {peak, "PEAK", 83, true},
+                                      {level, "Level", 86, true},
+                                      {warnings, "Warnings", 154, true},
+                                      {format, "Format", 145, false},
+                                      {duration, "Duration", 75, false},
+                                      {samplePeak, "Sample PEAK", 96, false},
+                                      {activeRms, "Act. RMS", 80, false},
+                                      {lufs, "LUFS", 74, false},
+                                      {activity, "Active", 70, false},
+                                      {gaps, "Gaps", 76, false},
+                                      {plan, "Plan", 160, false},
+                                      {gain, "Gain", 56, true},
+                                      {hpf, "HPF", 52, true},
+                                      {lpf, "LPF", 52, true},
+                                      {zaoYinMen, "Gate", 52, true},
+                                      {dengHuaQi, "EQ", 57, true},
+                                      {quChuJingYin, "Strip silence", 80, true},
+                                      {xiaoFengQi, "Clipper", 63, true},
+                                      {tiaoPingQi, "Leveler", 65, false},
+                                      {polarity, "Ø"_js, 42, false},
+                                      {duiQi, "Align", 120, true},
+                                      {hum, "Hum", 59, false},
+                                      {dc, "DC", 53, false},
+                                      {chain, "FX chain", 77, true},
+                                      {output, "Output name", 175, true},
+                                      {outLevel, "Out level", 82, true}};
+inline std::vector<int> visibleColumns(const String &saved) {
+    std::vector<int> ids;
+    auto parts = StringArray::fromTokens(saved, ",", "");
+    for (const auto &c : columns)
+        if (saved.isEmpty() ? c.shown : parts.contains(String((int)c.id))) ids.push_back(c.id);
+    if (ids.empty() && saved.isNotEmpty()) return visibleColumns({});
+    return ids;
+}
+inline String encodeColumns(const std::vector<int> &ids) {
+    StringArray parts;
+    for (auto id : ids)
+        parts.add(String(id));
+    return parts.joinIntoString(",");
+}
+inline std::vector<int> trackRows(const Review &r, bool hideInactive) {
+    std::vector<int> rows;
+    for (int i = 0; i < (int)r.tracks.size(); ++i) {
+        auto &t = r.tracks[i];
+        if (!t.hidden && !t.removed && (!hideInactive || t.enabled)) rows.push_back(i);
+    }
+    return rows;
+}
+inline const String dash = "—"_js;
+inline String outputLabel(const Track &track) { return track.output.isEmpty() ? dash : track.output; }
+inline String numberLabel(const Track &track) { return track.copyTag.isNotEmpty() ? "↳"_js : track.outputNumber ? String(track.outputNumber) : String{}; }
+inline String timeLabel(double seconds) {
+    int n = (int)std::max(0., seconds);
+    return String(n / 60) + ":" + String(n % 60).paddedLeft('0', 2);
+}
+inline double seconds(const var &d) {
+    return (double)d["rate"] > 0 ? (double)d["samples"] / (double)d["rate"] : 0.;
+}
+inline String rateLabel(double rate) {
+    return (std::fmod(rate, 1000.) == 0 ? String(juce::roundToInt(rate / 1000.)) : String(rate / 1000., 1)) +
+           " kHz";
+}
+inline String formatLabel(const var &d) { return d["bits"].toString() + " bit · "_js + rateLabel(d["rate"]); }
+inline String unitLabel(double value, const String &unit) {
+    return (unit.startsWith(" dB") ? String(value, 1) : String(juce::roundToInt(value))) + unit;
+}
+inline String dbLabel(double db) { return db <= silenceDb ? "−∞"_js : String(db, 1); }
+inline const Warning *warningOf(const Track &t, const String &name) {
+    for (auto &w : t.warnings)
+        if (w.name == name) return &w;
+    return nullptr;
+}
+inline bool saveInclusion(const File &file, var &state, const Track &t, bool on) {
+    bool empty = warningOf(t, "Empty"), duplicate = warningOf(t, "Duplicate");
+    if (empty && duplicate)
+        return saveDecisions(file, state, t.name, {{"enabled", on}, {"fix_Empty", !on}, {"fix_Duplicate", !on}});
+    if (empty) return saveDecisions(file, state, t.name, {{"enabled", on}, {"fix_Empty", !on}});
+    if (duplicate) return saveDecisions(file, state, t.name, {{"enabled", on}, {"fix_Duplicate", !on}});
+    return saveDecisions(file, state, t.name, {{"enabled", on}});
+}
+inline bool saveWarning(const File &file, var &state, const Track &t, const Warning &w, bool on) {
+    if (!w.selectable) return false;
+    if(w.name=="Bleed reduction"){
+        auto op=state.getProperty(t.name,{})["quLouYin"].clone();
+        if(!op.getDynamicObject())op=object();
+        put(op,"enabled",on);return saveDecisions(file,state,t.name,{{"quLouYin",op}});
+    }
+    juce::Identifier key("fix_" + w.name);
+    if (w.name == "Empty" || w.name == "Duplicate") {
+        auto *other = warningOf(t, w.name == "Empty" ? "Duplicate" : "Empty");
+        return saveDecisions(file, state, t.name, {{key, on}, {"enabled", !on && !(other && other->checked)}});
+    }
+    return saveDecisions(file, state, t.name, {{key, on}},
+                         w.name == "L/R pair" || w.name == "L/R level" ? t.partner : String{});
+}
+inline StringArray learnableWords(const String &name) {
+    StringArray words;
+    for (auto &token : tokens(name))
+        if (!token.containsOnly("0123456789")) words.addIfNotAlreadyThere(token);
+    return words;
+}
+inline String channelsLabel(const Track &t) {
+    if(t.parent.isNotEmpty())return t.stereoCopy?"STEREO":"MONO";
+    for (auto &w : t.warnings)
+        if (w.checked) {
+            if (w.name == "Fake stereo" || w.name == "Near mono") return "→ MONO"_js;
+            if (w.name == "L/R pair") return "L+R → STEREO"_js;
+        }
+    auto n = (int)t.data["channels"];
+    return n == 1 ? String("MONO") : n == 2 ? String("STEREO") : String(n) + " CH";
+}
+inline String plannedActions(const Track &t) {
+    StringArray items;
+    for (auto &w : t.warnings)
+        if (w.checked) items.add(w.action);
+    return items.joinIntoString(", ");
+}
+inline String sessionSummary(const Review &review) {
+    StringArray bits, rates;
+    double longest = 0;
+    for (auto &t : review.tracks) {
+        bits.addIfNotAlreadyThere(t.data["bits"].toString());
+        rates.addIfNotAlreadyThere(displayText(rateLabel(t.data["rate"])));
+        longest = std::max(longest, seconds(t.data));
+    }
+    bits.sortNatural();
+    rates.sortNatural();
+    return displayMessage("{0} tracks · {1} bit · {2} · {3}"_js,
+                          {String((int)review.tracks.size()), bits.joinIntoString("/"), rates.joinIntoString(" / "), timeLabel(longest)});
+}
+struct WarningRow {
+    String track, type;
+    Warning warning;
+};
+inline std::vector<WarningRow> warningRows(const Review &r) {
+    std::vector<WarningRow> rows;
+    for (auto &w : r.warnings)
+        rows.push_back({{}, "Session", w});
+    for (auto &t : r.tracks)
+        if (!t.removed)
+            for (auto &w : t.warnings)
+                rows.push_back({t.name, t.classification.label(), w});
+    return rows;
+}
+inline double spectrumX(double hz) { return std::log2(hz / 20.) / std::log2(1000.); }
+inline double tiltedDb(double db, double hz) { return db + 4.5 * std::log2(hz / 1000.); }
+inline double seekFraction(double x, double width) { return width > 0 ? std::clamp(x / width, 0., 1.) : 0.; }
+class MeterHold {
+  public:
+    using Pair = std::array<float, 2>;
+    bool empty() const { return frames.empty(); }
+    void clear() { frames.clear(); }
+    Pair update(double milliseconds, Pair values, bool playing) {
+        if (playing) frames.emplace_back(milliseconds, values);
+        while (!frames.empty() && milliseconds - frames.front().first >= 1500.)
+            frames.pop_front();
+        Pair held{};
+        for (auto &frame : frames)
+            for (int c = 0; c < 2; ++c)
+                held[c] = std::max(held[c], frame.second[c]);
+        return held;
+    }
+
+  private:
+    std::deque<std::pair<double, Pair>> frames;
+};
+struct OpenedSession {
+    Session session;
+    var state;
+    std::map<String, var> data;
+    Review result;
+    int pending = 0, estimatedSeconds = 0;
+};
+inline OpenedSession openCached(Session session, const Settings &s, const Cancel &cancel = {}) {
+    OpenedSession out;
+    out.state = readState(s, session);
+    StringArray pendingExtraction;
+    auto prepared = prepare(session, s, cancel, &pendingExtraction);
+    session.error = prepared.getErrorMessage();
+    juce::int64 uncachedBytes = 0;
+    auto model=Yamnet::installed(s);
+    if (prepared.wasOk() && !model->layers.empty() && !pendingExtraction.isEmpty()) {
+        prepared=prepare(session,s,cancel);
+        session.error=prepared.getErrorMessage();
+        if(prepared.wasOk())pendingExtraction.clear();
+    }
+    if (prepared.wasOk())
+        for (auto &name : session.tracks) {
+            if (cancel && cancel()) break;
+            if (session.unreadable.count(name)) continue;
+            auto cached = pendingExtraction.contains(name)
+                              ? var{}
+                              : cachedAnalysis(session.trackRoot.getChildFile(name), s.cache);
+            if (!model->layers.empty() && !pendingExtraction.contains(name)) {
+                auto heard=soundAnalysis(session.trackRoot.getChildFile(name),s.cache,*model,cancel);
+                if (cached.isObject())put(cached,"heard",heard);
+            }
+            if (cached.isObject())
+                out.data.emplace(name, std::move(cached));
+            else {
+                ++out.pending;
+                uncachedBytes += session.trackRoot.getChildFile(name).getSize();
+            }
+        }
+    if (out.pending) {
+        if (!uncachedBytes && session.archive) uncachedBytes = session.source.getSize();
+        out.estimatedSeconds = std::max(1, out.pending / 2 + (int)(uncachedBytes / (16 * 1024 * 1024)));
+    } else if (prepared.wasOk()) {
+        if (!pendingExtraction.isEmpty()) {
+            auto extracted = prepare(session, s, cancel);
+            if (extracted.failed()) {
+                session.error = extracted.getErrorMessage();
+                out.session = std::move(session);
+                return out;
+            }
+        }
+        try {
+            out.result = review(session, out.data, s.aliases, out.state);
+            analyseMusic(session, out.result, s, out.state, cancel);
+        } catch (const std::exception &exception) {
+            session.error = String::fromUTF8(exception.what());
+        }
+    }
+    out.session = std::move(session);
+    return out;
+}
+} // namespace qianzou::ui

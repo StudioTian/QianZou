@@ -1,0 +1,5 @@
+#pragma once
+namespace qianzou {
+inline constexpr char releaseVersion[] = "@QIANZOU_VERSION@";
+inline constexpr char releaseTitle[] = "@QIANZOU_DISPLAY_NAME@";
+}
