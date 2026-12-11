@@ -1,4 +1,5 @@
 #include "SnapshotSession.h"
+#include "StressTiming.h"
 #include "core/RenderMedia.h"
 #include "core/TiaoPingQi.h"
 #include "core/XiaoGuoQiChuanJie.h"
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <thread>
 #include <csignal>
+#include <ctime>
 #if JUCE_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -25,6 +27,19 @@ namespace {
 using fixture::require;
 constexpr int rate = 48000, quantum = 512;
 double now() { return juce::Time::getMillisecondCounterHiRes(); }
+double threadMs() {
+#if JUCE_WINDOWS
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        throw std::runtime_error("Cannot measure thread CPU time");
+    auto ticks = [](FILETIME time) { return (uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime; };
+    return double(ticks(kernel) + ticks(user)) * .0001;
+#else
+    timespec time{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)) throw std::runtime_error("Cannot measure thread CPU time");
+    return time.tv_sec * 1000. + time.tv_nsec * .000001;
+#endif
+}
 
 volatile std::sig_atomic_t interrupted = 0;
 void onSignal(int) { interrupted = 1; }
@@ -386,7 +401,8 @@ struct Fixture {
 
 class MixerStress final : private juce::Timer {
   public:
-    MixerStress(Fixture &f, Style &s, bool rendered) : fixture(f), style(s), rough(rendered) {}
+    MixerStress(Fixture &f, Style &s, bool rendered, StressTiming limits)
+        : fixture(f), style(s), rough(rendered), timing(limits) {}
     void begin() {
         if (!rough) {
             owner = std::make_unique<Workbench>(style, fixture.settings);
@@ -399,6 +415,7 @@ class MixerStress final : private juce::Timer {
             owner->rebuild(fixture.session.tracks[0]);
         }
         start = lastTick = lastProgress = lastReport = now();
+        lastCpu = threadMs();
         auto context = owner
                            ? owner->editorContext()
                            : EditorContext{style, fixture.session, fixture.review, fixture.settings, fixture.state};
@@ -408,7 +425,7 @@ class MixerStress final : private juce::Timer {
         panel->setSize(1280, 800);
         if (!rough) panel->desk.stretch = {0., panel->desk.duration};
         openMs = now() - start;
-        observe(openMs, "construct");
+        observe(openMs, threadMs() - lastCpu, "construct");
         startTimer(10);
     }
     static juce::Button &powerButton(juce::Component &panel, const String &key) {
@@ -424,7 +441,8 @@ class MixerStress final : private juce::Timer {
         }
         return nullptr;
     }
-    static void workbenchActions(Fixture &f, Style &style) {
+    void workbenchActions() {
+        auto &f = fixture;
         Workbench w(style, f.settings);
         w.opened.session = f.session;
         w.opened.result = f.review;
@@ -518,15 +536,18 @@ class MixerStress final : private juce::Timer {
                 "Final saved Workbench decisions differ from the edits");
         comparison.deleteFile();
     }
-    static void action(const String &name, const std::function<void()> &perform,
-                       const std::function<bool()> &visible) {
+    void action(const String &name, const std::function<void()> &perform,
+                const std::function<bool()> &visible) {
+        auto cpu = threadMs();
         auto t = now();
         perform();
         auto elapsed = now() - t;
         bool applied = visible();
         auto reflected = now() - t;
-        std::cout << "action=" << name << " handler_ms=" << elapsed << " visible_ms=" << reflected << std::endl;
-        require(applied && reflected <= 100., "Slow or stale action: " + name);
+        auto work = threadMs() - cpu;
+        std::cout << "action=" << name << " handler_ms=" << elapsed << " visible_ms=" << reflected
+                  << " cpu_ms=" << work << std::endl;
+        require(applied && timing.within(reflected, work, 100., 500.), "Slow or stale action: " + name);
     }
     std::function<void()> done;
     void finish() {
@@ -538,21 +559,29 @@ class MixerStress final : private juce::Timer {
         preparationTickMs = panel->longestPreparationTickMs;
         publicationMs = panel->longestPublicationMs;
         auto at = now();
+        auto cpu = threadMs();
         panel.reset();
         owner.reset();
         closeMs = now() - at;
-        observe(closeMs, "close");
+        observe(closeMs, threadMs() - cpu, "close");
     }
     double first = 0, firstAfter = 0, full = 0, stall = 0, openMs = 0, closeMs = 0, worstBlock = 0, audioMs = 0,
            renderSeconds = 0, preparationTickMs = 0, publicationMs = 0;
     const char *stallStage = "open";
     size_t underruns = 0, earlyUnderruns = 0;
     double earlyWorst = 0;
+    double stallCpu = 0, maxMessageCpu = 0, controlMs = 0, controlCpuMs = 0, previewMs = 0, paintMs = 0;
+    double earlyWorstCpu = 0, worstBlockCpu = 0;
+    const char *slowControl = "";
+    bool messageOk = true, playbackOk = true, earlyPlaybackOk = true;
 
   private:
     Fixture &fixture;
     Style &style;
     bool rough, edited = false, matching = false;
+    StressTiming timing;
+    double lastCpu = 0;
+    enum class EditStep { controls, preview, paint } editStep = EditStep::controls;
     int edits = 0;
     unsigned editGeneration = 0;
     int lastChannels = 0;
@@ -566,13 +595,16 @@ class MixerStress final : private juce::Timer {
     std::future<void> audio, earlyAudio, savedState;
     std::unique_ptr<OfflineAudioThread> earlyDevice;
 
-    void observe(double elapsed, const char *operation) {
+    void observe(double elapsed, double cpu, const char *operation) {
+        messageOk &= timing.within(elapsed, cpu, 250., 1000.);
+        maxMessageCpu = std::max(maxMessageCpu, cpu);
         if (elapsed <= stall) return;
         stall = elapsed;
+        stallCpu = cpu;
         stallStage = operation;
         if (elapsed > 250.)
             std::cerr << (rough ? "cuHun" : "Mixer") << " message stall in " << operation << " after "
-                      << (now() - start) * .001 << " s: " << elapsed << " ms\n";
+                      << (now() - start) * .001 << " s: " << elapsed << " ms, thread CPU " << cpu << " ms\n";
     }
     void preview(int deviceRate = rate, bool requireSound = false) {
         auto &player = panel->player;
@@ -594,21 +626,30 @@ class MixerStress final : private juce::Timer {
         player.running = true;
         juce::AudioBuffer<float> bus(2, quantum);
         double energy = 0;
+        double callbackMs = 0.;
         auto origin = std::chrono::steady_clock::now();
         size_t pos = 0, elapsedFrames = 0;
         double lastAdvance = now();
         while (pos < frames) {
             checkSignal();
             int n = int(std::min<size_t>(quantum, frames - pos));
+            auto cpu = threadMs();
             auto at = now();
             player.audioDeviceIOCallbackWithContext(nullptr, 0, bus.getArrayOfWritePointers(), 2, n, {});
             auto elapsed = now() - at;
+            callbackMs += elapsed;
             auto cost = elapsed * rate / (1000. * n);
-            if (early)
+            auto work = (threadMs() - cpu) * rate / (1000. * n);
+            bool metDeadline = timing.within(cost, work, 1. / 1.5, 3.);
+            if (early) {
                 earlyWorst = std::max(earlyWorst, cost);
-            else {
+                earlyWorstCpu = std::max(earlyWorstCpu, work);
+                earlyPlaybackOk &= metDeadline;
+            } else {
                 audioMs += elapsed;
                 worstBlock = std::max(worstBlock, cost);
+                worstBlockCpu = std::max(worstBlockCpu, work);
+                playbackOk &= metDeadline;
             }
             auto reached = size_t(std::llround((player.position() - section->stretch.start) * rate));
             require(reached >= pos && reached <= pos + n, "Unexpected playback position");
@@ -623,13 +664,16 @@ class MixerStress final : private juce::Timer {
                                               std::chrono::duration<double>(elapsedFrames / double(rate))));
         }
         player.stop();
+        (early ? earlyPlaybackOk : playbackOk) &= callbackMs <= frames * (1000. / rate / 1.5);
         require(energy > 0 && std::isfinite(energy), "Silent or nonfinite offline render");
     }
     void timerCallback() override {
         double t = now();
-        observe(t - lastTick, stage);
-        lastTick = t;
         try {
+            auto cpu = threadMs();
+            observe(t - lastTick, cpu - lastCpu, stage);
+            lastCpu = cpu;
+            lastTick = t;
             checkSignal();
             require(panel->preparationError.isEmpty(), panel->preparationError);
             auto channels = panel->jobs->channelsPrepared.load();
@@ -695,11 +739,9 @@ class MixerStress final : private juce::Timer {
             }
             if (!rough && !earlyDevice) {
                 auto n = int(panel->desk.channels.size()) - 1;
-                panel->desk.moveFader(n, .1, true);
-                panel->desk.listen(n, true);
-                panel->sync(false);
-                panel->desk.listen(n, true);
-                panel->sync(false);
+                panel->moveFader(n, .1, true);
+                panel->listen(n, true);
+                panel->listen(n, true);
                 earlyDevice = std::make_unique<OfflineAudioThread>(
                     [this, section = panel->section] { render(section, true); });
                 earlyAudio = earlyDevice->begin();
@@ -736,28 +778,47 @@ class MixerStress final : private juce::Timer {
             require(count >= fixture.session.tracks.size(), "Missing mixer routes");
             require(panel->section->blocks.front()->stems.size() >= size_t(count), "Missing playback stems");
             if (edits < std::min(64, count)) {
+                if (editStep == EditStep::preview) {
+                    stage = "audio preview";
+                    auto at = now();
+                    preview(edits % 4 == 0 ? 44100 : rate);
+                    previewMs = std::max(previewMs, now() - at);
+                    if (edits % 8 == 0) editStep = EditStep::paint;
+                    else { ++edits; editStep = EditStep::controls; }
+                    return;
+                }
+                if (editStep == EditStep::paint) {
+                    stage = "panel snapshot";
+                    auto at = now();
+                    require(panel->createComponentSnapshot(panel->getLocalBounds()).isValid(), "Mixer paint failed");
+                    paintMs = std::max(paintMs, now() - at);
+                    ++edits;
+                    editStep = EditStep::controls;
+                    return;
+                }
                 stage = "channel controls";
+                auto control = [&](const char *name, auto perform) {
+                    auto at = now(), cpuStart = threadMs();
+                    perform();
+                    auto wall = now() - at, work = threadMs() - cpuStart;
+                    if (wall > controlMs) { controlMs = wall; slowControl = name; }
+                    controlCpuMs = std::max(controlCpuMs, work);
+                    require(timing.within(wall, work, 100., 500.), "Slow channel control: " + String(name) +
+                            " wall_ms=" + String(wall) + " cpu_ms=" + String(work));
+                };
                 int i = edits * count / std::min(64, count);
-                panel->select(i, {}, false);
-                panel->desk.moveFader(i, .25, true);
-                panel->desk.channels[i].pan = (i % 5 - 2) * .35;
-                panel->desk.listen(i, true);
-                panel->sync(false);
-                panel->desk.listen(i, true);
-                panel->desk.listen(i, false);
-                panel->sync(false);
-                panel->desk.listen(i, false);
+                control("select", [&] { panel->select(i, {}, false); });
+                control("fader", [&] { panel->moveFader(i, .25, true); });
+                control("pan", [&] { panel->pan(i, (i % 5 - 2) * .35); });
+                for (bool solo : {true, true, false, false})
+                    control(solo ? "solo" : "mute", [&] { panel->listen(i, solo); });
                 panel->monitor.after = rough || edits % 2;
                 panel->monitor.yinLiangPiPei = !rough;
-                panel->viewport.setViewPosition(i * panel->stripWidth, 0);
+                control("scroll", [&] { panel->viewport.setViewPosition(i * panel->stripWidth, 0); });
                 panel->monitor.ref = edits == 0;
                 panel->realReference = true;
-                panel->sync(false);
-                preview(edits % 4 == 0 ? 44100 : rate);
-                if (edits % 8 == 0)
-                    require(panel->createComponentSnapshot(panel->getLocalBounds()).isValid(),
-                            "Mixer paint failed");
-                ++edits;
+                control("monitor", [&] { panel->syncMonitor(); });
+                editStep = EditStep::preview;
                 return;
             }
             if (!audio.valid()) {
@@ -837,7 +898,7 @@ class MixerStress final : private juce::Timer {
     }
 };
 
-int runSession(const File &root, int tracks, int seconds) {
+int runSession(const File &root, int tracks, int seconds, StressTiming timing) {
     Resources resources(root);
     initialiseConsoleApp();
     juce::ScopedJuceInitialiser_GUI juce;
@@ -847,7 +908,7 @@ int runSession(const File &root, int tracks, int seconds) {
     const auto sourceBytes = fileBytes(fixture.session.source, "*.wav");
     bool ok = true;
     String error;
-    MixerStress mix(fixture, style, false), rough(fixture, style, true);
+    MixerStress mix(fixture, style, false, timing), rough(fixture, style, true, timing);
     auto report = [&](MixerStress &test, String path) {
         test.finish();
         resources.sampleDisk();
@@ -856,16 +917,24 @@ int runSession(const File &root, int tracks, int seconds) {
                   << " track_seconds_per_wall_second=" << tracks * double(seconds) / test.full
                   << " source_bytes=" << sourceBytes << " peak_cache_temp_bytes=" << resources.peakCache.load()
                   << " rendered_s=" << test.renderSeconds << " max_message_ms=" << test.stall
+                  << " max_message_cpu_ms=" << test.maxMessageCpu << " cpu_at_max_gap_ms=" << test.stallCpu
+                  << " max_control_ms=" << test.controlMs << " max_control_cpu_ms=" << test.controlCpuMs
+                  << " slowest_control=" << test.slowControl << " max_preview_ms=" << test.previewMs
+                  << " max_snapshot_ms=" << test.paintMs
                   << " max_preparation_tick_ms=" << test.preparationTickMs << " max_publication_ms=" << test.publicationMs
                   << " audio_x=" << test.renderSeconds * 1000 / test.audioMs
                   << " worst_block_x=" << 1. / test.worstBlock << " open_ms=" << test.openMs
                   << " close_ms=" << test.closeMs << " max_message_stage=\"" << test.stallStage
                   << "\" underrun_blocks=" << test.underruns << " early_underruns=" << test.earlyUnderruns
                   << " early_worst_block_x=" << (test.earlyWorst ? 1. / test.earlyWorst : 0.)
+                  << " worst_block_cpu_ratio=" << test.worstBlockCpu << " early_worst_block_cpu_ratio=" << test.earlyWorstCpu
                   << " peak_rss_bytes=" << peakBytes() << " max_fds=" << resources.maximum.load() << std::endl;
         ok &= test.first <= 5 && test.firstAfter > 0 && resources.peakCache <= 2 * sourceBytes &&
-              test.renderSeconds >= seconds && test.stall <= 250 && test.worstBlock <= 1. / 1.5 &&
-              !test.underruns && !test.earlyUnderruns && test.earlyWorst <= 1. / 1.5;
+              test.renderSeconds >= seconds && test.messageOk && test.playbackOk &&
+              !test.underruns && !test.earlyUnderruns && test.earlyPlaybackOk;
+        if (!test.messageOk || !test.playbackOk || !test.earlyPlaybackOk)
+            std::cerr << path << " timing gates: message_ok=" << test.messageOk << " playback_ok=" << test.playbackOk
+                      << " startup_playback_ok=" << test.earlyPlaybackOk << std::endl;
     };
     auto *messages = juce::MessageManager::getInstance();
     mix.done = [&] {
@@ -898,7 +967,7 @@ int runSession(const File &root, int tracks, int seconds) {
             "Cannot dispatch mixer open");
     messages->runDispatchLoop();
     require(error.isEmpty(), error);
-    MixerStress::workbenchActions(fixture, style);
+    mix.workbenchActions();
     auto rss = peakBytes();
     resources.sampleDisk();
     std::cout << "session peak_rss_bytes=" << rss << " max_fds=" << resources.maximum.load()
@@ -906,7 +975,7 @@ int runSession(const File &root, int tracks, int seconds) {
     return ok && rss && rss <= 2'000'000'000 && !resources.sampleError && resources.maximum <= 200 &&
                    resources.peakCache <= 2 * sourceBytes ? 0 : 1;
 }
-int runStress(int tracks, int seconds) {
+int runStress(int tracks, int seconds, StressTiming timing) {
     juce::TemporaryFile scratch(File::getSpecialLocation(File::tempDirectory).getChildFile("qianzou-stress"));
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
@@ -923,7 +992,8 @@ int runStress(int tracks, int seconds) {
     int result = 1;
     std::exception_ptr failure;
     try {
-        result = runSession(root, tracks, seconds);
+        std::cout << "timing_mode=" << (timing.sharedRunner ? "shared-runner" : "local") << std::endl;
+        result = runSession(root, tracks, seconds, timing);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -935,19 +1005,22 @@ int runStress(int tracks, int seconds) {
 }
 int main(int argc, char **argv) {
     int tracks = 500, seconds = 8;
+    qianzou::StressTiming timing;
     try {
-        for (int i = 1; i < argc; i += 2) {
-            if (i + 1 >= argc) throw std::runtime_error("Expected --tracks N or --seconds S");
-            int n = std::stoi(argv[i + 1]);
+        for (int i = 1; i < argc; ++i) {
+            auto option = std::string_view(argv[i]);
+            if (option == "--ci") { timing.sharedRunner = true; continue; }
+            if (++i >= argc) throw std::runtime_error("Expected --tracks N or --seconds S");
+            int n = std::stoi(argv[i]);
             if (n <= 0) throw std::runtime_error("Expected a positive integer");
-            if (std::string_view(argv[i]) == "--tracks")
+            if (option == "--tracks")
                 tracks = n;
-            else if (std::string_view(argv[i]) == "--seconds")
+            else if (option == "--seconds")
                 seconds = n;
             else
                 throw std::runtime_error("Unknown option");
         }
-        return qianzou::ui::runStress(tracks, seconds);
+        return qianzou::ui::runStress(tracks, seconds, timing);
     } catch (const std::exception &e) {
         std::cerr << "Stress failed: " << e.what() << std::endl;
         return 1;

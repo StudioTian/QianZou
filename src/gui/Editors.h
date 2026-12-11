@@ -40,6 +40,7 @@ class EditorPanel : public juce::Component {
     juce::TextButton discard{"DISCARD"}, accept{"SAVE CHANGES"};
     virtual void layout(Rectangle<int>) = 0;
     virtual bool apply();
+    virtual var stateForSave() const { return draft; }
     const Track *selected() const;
     void write(const String &entry, const String &key, const var &v);
     void inform(String);

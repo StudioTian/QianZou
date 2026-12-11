@@ -40,7 +40,7 @@ struct HunYinQiDesk {
     HunYinQiDesk(const Review &, const var &saved, double tempo = 0);
     void startFaders(const std::map<String, double> &levels);
     void select(int, bool ctrl = false, bool shift = false, bool passSolo = true);
-    void moveFader(int, double delta, bool alt = false);
+    std::set<int> moveFader(int, double delta, bool alt = false);
     void link(int, bool range = false);
     void listen(int, bool solo);
     bool audible(int) const;

@@ -22,22 +22,24 @@ void HunYinQiPlayer::update(std::shared_ptr<const HunYinQiSection> section, cons
     if (newest)
         for (int i = 0; i < newest->routing->names.size(); ++i)
             readings.emplace(newest->routing->names[i], newest->routing->meters[i]);
-    bool solo = std::any_of(desk.channels.begin(), desk.channels.end(), [](auto &c) { return c.solo; });
+    scene->hasSolo = std::any_of(desk.channels.begin(), desk.channels.end(), [](auto &c) { return c.solo; });
+    scene->selected = desk.primary;
     for (auto &s : scene->section->blocks.front()->stems) {
         Route r;
         r.fader = 0;
+        auto k = routing->meters.size();
         routing->names.add(s.id);
         if (auto it = channels.find(s.id); it != channels.end()) {
             auto index = it->second;
-            routing->routeAtStrip[index] = int(routing->routes.size());
+            routing->routeAtStrip[index] = int(k);
             auto &channel = desk.channels[index];
             auto [l, rr] = panGains(channel.pan, law);
-            r = {index, l, rr, !channel.mute && (!solo || channel.solo) ? faderGain(channel.db) : 0.,
-                 desk.primary == index};
+            r = {index, l, rr, channel.mute ? 0. : faderGain(channel.db), channel.solo};
         }
         if (scene->section->matches.count(s.id))
             r.yinLiangPiPei = scene->section->matches.at(s.id);
-        routing->routes.push_back(r);
+        if (k % Scene::pageSize == 0) scene->channels.push_back(std::make_shared<Scene::Page>());
+        scene->channels.back()->at(k % Scene::pageSize) = r;
         auto it = readings.find(s.id);
         routing->meters.push_back(it != readings.end() ? it->second : std::make_shared<Readout>());
     }
@@ -45,6 +47,30 @@ void HunYinQiPlayer::update(std::shared_ptr<const HunYinQiSection> section, cons
     if (!playing() && (position() < scene->section->stretch.start ||
                        position() >= scene->section->stretch.start + scene->section->stretch.length))
         seek(scene->section->stretch.start);
+    publish(std::move(scene));
+}
+void HunYinQiPlayer::updateChannels(std::shared_ptr<const HunYinQiSection> section, const HunYinQiDesk &desk,
+                                    const std::set<int> &changed, bool hasSolo, double law, MonitorSettings controls) {
+    if (!section || !newest) return;
+    auto scene = std::make_shared<Scene>(*newest);
+    scene->section = std::move(section);
+    scene->selected = desk.primary;
+    scene->hasSolo = hasSolo;
+    scene->controls = controls;
+    scene->master = faderGain(desk.master);
+    for (int i : changed) {
+        if (!juce::isPositiveAndBelow(i, int(scene->routing->routeAtStrip.size()))) continue;
+        auto k = scene->routing->routeAtStrip[i];
+        if (k < 0) continue;
+        auto index = size_t(k) / Scene::pageSize;
+        auto &page = scene->channels[index];
+        if (page == newest->channels[index]) page = std::make_shared<Scene::Page>(*page);
+        auto &r = (*page)[size_t(k) % Scene::pageSize];
+        auto &channel = desk.channels[i];
+        std::tie(r.l, r.r) = panGains(channel.pan, law);
+        r.fader = channel.mute ? 0. : faderGain(channel.db);
+        r.solo = channel.solo;
+    }
     publish(std::move(scene));
 }
 void HunYinQiPlayer::updateMatches(std::shared_ptr<const HunYinQiSection> section) {
@@ -131,19 +157,20 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
     int firstColumn = firstStrip.load(std::memory_order_relaxed),
         endColumn = endStrip.load(std::memory_order_relaxed);
     int split = rowSplit.load(std::memory_order_relaxed);
-    for (size_t k = 0; k < std::min(scene.routing->routes.size(), block->stems.size()); ++k) {
-        auto &r = scene.routing->routes[k];
+    for (size_t k = 0; k < std::min(scene.routing->meters.size(), block->stems.size()); ++k) {
+        const auto &r = (*scene.channels[k / Scene::pageSize])[k % Scene::pageSize];
         auto &stem = block->stems[k];
         auto &audio = scene.controls.after && !stem.after.empty() ? stem.after : stem.before;
         if (audio.empty() || !block->frames) continue;
         double match = 1.;
         if (!scene.controls.after && scene.controls.yinLiangPiPei)
             match = k < s.matchesByRoute.size() ? s.matchesByRoute[k] : r.yinLiangPiPei;
-        double g = match * r.fader;
+        double g = !scene.hasSolo || r.solo ? match * r.fader : 0.;
+        bool selected = r.index >= 0 && r.index == scene.selected;
         double norm = audio.size() == 1 ? 1. : std::max(r.l, r.r);
         int column = r.index < split ? r.index : r.index - split;
         bool meterStrip = meters && column >= firstColumn && column < endColumn;
-        if (!g && !r.selected && !meterStrip) continue;
+        if (!g && !selected && !meterStrip) continue;
         for (size_t c = 0; c < audio.size(); ++c) {
             auto &lane = audio[c];
             if (lane.size() < block->frames) continue;
@@ -164,7 +191,7 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
             }
             if (left != 0.) juce::FloatVectorOperations::addWithMultiply(leftBus.data(), samples, left, n);
             if (right != 0.) juce::FloatVectorOperations::addWithMultiply(rightBus.data(), samples, right, n);
-            if (r.selected) {
+            if (selected) {
                 const double scale = match * match / audio.size();
                 for (int j = 0; j < n; ++j)
                     frames[j].preSquared += scale * samples[j] * samples[j];

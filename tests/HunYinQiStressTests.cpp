@@ -1,8 +1,10 @@
 #include "gui/Workbench.h"
+#include "TestDiagnostics.h"
 #include "core/RenderMedia.h"
 #include "core/XiaoGuoQiChuanJie.h"
 #include "gui/HunYinQiPanel.h"
 #include "../tools/SnapshotSession.h"
+#include "../tools/StressTiming.h"
 #include <iostream>
 #if JUCE_MAC || JUCE_LINUX
 #include <sys/mman.h>
@@ -324,6 +326,46 @@ class SnapshotCapture {
         panel->modify(t.name, "hpf", controls);
         require(enabled(t.plan["hpf"]) == on, "Mixer card kept stale plan until the background review");
     }
+    static void channelControls(TinySession &s, Style &style) {
+        auto panel = std::make_unique<HunYinQiPanel>(EditorContext{style, s.session, s.review, s.prefs, s.state});
+        auto section = std::make_shared<HunYinQiSection>();
+        auto block = std::make_shared<HunYinQiBlock>();
+        for (auto &channel : panel->desk.channels) block->stems.push_back({channel.id, {}, {}, {}});
+        std::reverse(block->stems.begin(), block->stems.end());
+        section->rate = 48000;
+        section->stretch = {0, 1};
+        section->blocks = {block};
+        panel->section = section;
+        panel->sync(false);
+        panel->select(0, {}, false);
+        auto before = panel->player.newest;
+        panel->curveSolo.onClick();
+        require(panel->desk.channels[0].solo && panel->curveSolo.getToggleState() &&
+                    panel->player.newest->routing == before->routing,
+                "solo rebuilt the route table or failed to update the control");
+        panel->pan(0, .5);
+        panel->moveFader(0, 3., true);
+        panel->listen(0, false);
+        auto after = panel->player.newest;
+        auto k = size_t(after->routing->routeAtStrip[0]);
+        auto page = k / after->pageSize, offset = k % after->pageSize;
+        require(page > 0 && before->channels[page] != after->channels[page] &&
+                    before->channels[0] == after->channels[0] && !after->hasSolo &&
+                    (*after->channels[page])[offset].fader == 0. && (*before->channels[page])[offset].fader > 0.,
+                "single-strip edits changed other route pages or mutated an active scene");
+        require(panel->pendingDesk && sameDecision(panel->stateForSave()["hunYinQi"], panel->desk.save()),
+                "incremental controls lost persisted desk settings");
+        auto &copy = panel->desk.channels[0];
+        copy.copy = true;
+        panel->moveFader(0, 1., true);
+        auto saved = panel->desk.save();
+        panel->listen(0, true);
+        require(!copy.mute && sameDecision(panel->stateForSave()["hunYinQi"], saved),
+                "temporary solo changed the saved copy mute");
+        panel->moveFader(0, -1., true);
+        require(sameDecision(panel->stateForSave()["hunYinQi"], panel->desk.save()),
+                "a subsequent persisted edit failed to capture the current mute");
+    }
     static void menus(TinySession &s, Style &style) {
         Workbench w(style, s.prefs);
         w.opened.session = s.session;
@@ -591,16 +633,25 @@ int mixerStressChecks(const File &root, String only) {
     style.apply(false);
     TinySession s(root.getChildFile("mixer-regression"), 40);
     int count = 0;
-    StringArray failures;
-    auto run = [&](String name, auto fn) {
+    auto run = [&](const char *name, auto fn) {
         if (only.isNotEmpty() && only != name) return;
-        try {
-            fn();
-            ++count;
-        } catch (const std::exception &e) {
-            failures.add(name + " - " + e.what());
-        }
+        testDiagnostics::begin(name);
+        fn();
+        ++count;
     };
+    run("mixer stack footprint", [] {
+        require(sizeof(HunYinQiPanel) < 128 * 1024, "Mixer panel exceeds the test stack budget");
+    });
+    run("channel controls", [&] { SnapshotCapture::channelControls(s, style); });
+    run("shared runner timing", [] {
+        StressTiming local, ci{true};
+        require(!local.within(310., 12., 250., 1000.) && ci.within(310., 12., 250., 1000.) &&
+                    !ci.within(310., 260., 250., 1000.) && !ci.within(1100., 12., 250., 1000.),
+                "shared runner must bound UI work and wall time, local timing must stay strict");
+        require(!local.within(1.1, .1, 1. / 1.5, 3.) && ci.within(1.1, .1, 1. / 1.5, 3.) &&
+                    !ci.within(1.1, .8, 1. / 1.5, 3.) && !ci.within(4., .1, 1. / 1.5, 3.),
+                "audio callback CPU overruns or prolonged stalls escaped the timing gate");
+    });
     run("effect tail storage", [&] {
         auto chain = xiaoGuoQiChuanJieDefaults();
         put(chain, "enabled", true);
@@ -902,7 +953,7 @@ int mixerStressChecks(const File &root, String only) {
     run("playback residency during refresh", [] { SnapshotCapture::playbackPageResidency(true); });
 #endif
     run("edge blocks", [&] { SnapshotCapture::player(s, false); });
-    if (!failures.isEmpty()) throw std::runtime_error(failures.joinIntoString("\n").toStdString());
+    require(count > 0, "Unknown Mixer case: " + only);
     return count;
 }
 }

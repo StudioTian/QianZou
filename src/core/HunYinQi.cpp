@@ -247,17 +247,19 @@ void HunYinQiDesk::select(int i, bool ctrl, bool shift, bool passSolo) {
     if (!picked.count(primary))
         primary = picked.count(i) ? i : *picked.begin();
 }
-void HunYinQiDesk::moveFader(int i, double delta, bool alt) {
+std::set<int> HunYinQiDesk::moveFader(int i, double delta, bool alt) {
     if (!juce::isPositiveAndBelow(i, (int)channels.size()))
-        return;
+        return {};
     auto group = !alt && picked.count(i) ? picked : std::set<int>{i};
     if (!alt) {
         auto original = group;
+        int last = -1;
         for (int j : original) {
-            for (int k = j; k > 0 && channels[k - 1].link == channels[k].id; --k)
-                group.insert(k - 1);
-            for (int k = j; k + 1 < (int)channels.size() && channels[k].link == channels[k + 1].id; ++k)
-                group.insert(k + 1);
+            if (j <= last) continue;
+            for (int k = j; k > 0 && channels[k - 1].link == channels[k].id; --k) group.insert(k - 1);
+            last = j;
+            while (last + 1 < (int)channels.size() && channels[last].link == channels[last + 1].id)
+                group.insert(++last);
         }
     }
     for (int j : group) {
@@ -265,6 +267,7 @@ void HunYinQiDesk::moveFader(int i, double delta, bool alt) {
         channels[j].moved = true;
         channels[j].needsStart = false;
     }
+    return group;
 }
 void HunYinQiDesk::link(int i, bool range) {
     if (!juce::isPositiveAndBelow(i, (int)channels.size() - 1))

@@ -9,8 +9,10 @@
 #include "core/Core.h"
 #include "gui/ReviewModel.h"
 #include "gui/ConsoleApp.h"
+#include "TestDiagnostics.h"
 #include <barrier>
 #include <clocale>
+#include <csignal>
 #include <future>
 #include <iostream>
 #include <numbers>
@@ -69,6 +71,21 @@ void classifierLocaleTests() {
     require(nfc && nfd, "Uppercase NFC and decomposed flute in the C locale");
     require(accentedAlias && ideographs, "Unicode learned aliases in the C locale");
     require(separated, "A pictograph following a track name is a word boundary");
+}
+void diagnosticsTests() {
+    auto exe = File::getSpecialLocation(File::currentExecutableFile).getFullPathName();
+    for (auto kind : {"terminate", "fault"}) {
+        juce::ChildProcess child;
+        require(child.start({exe, "--diagnostic-probe", kind}), "Start crash diagnostic probe");
+        if (!child.waitForProcessToFinish(10000)) {
+            child.kill();
+            throw std::runtime_error("Crash diagnostic probe did not exit");
+        }
+        auto report = child.readAllProcessOutput();
+        require(child.getExitCode() != 0 && report.contains("[ RUN ] diagnostic probe") &&
+                    report.contains("FATAL in diagnostic probe:"),
+                "Missing fatal case diagnostic for " + String(kind) + ": " + report);
+    }
 }
 void classifierTests() {
     struct Example {
@@ -557,38 +574,65 @@ int xiaoGuoQiChuanJieTests(const File&);
 int m10Tests(const File&);
 namespace qianzou::ui { int mixerStressChecks(const File &, String); }
 int main(int argc,char **argv) {
+    testDiagnostics::install();
 #if defined(_WIN32)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 #endif
-
-    juce::TemporaryFile fixture(
-        File::getSpecialLocation(File::tempDirectory).getChildFile("qianzou-test-fixture"));
+    if (argc == 3 && std::string_view(argv[1]) == "--diagnostic-probe") {
+        testDiagnostics::begin("diagnostic probe");
+        if (std::string_view(argv[2]) == "terminate") std::terminate();
+#if defined(_WIN32)
+        RaiseException(EXCEPTION_ACCESS_VIOLATION, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+#else
+        std::raise(SIGABRT);
+#endif
+        return 1;
+    }
     try {
+        testDiagnostics::begin("classifier locale");
         classifierLocaleTests();
+        testDiagnostics::begin("fixture setup");
         initialiseConsoleApp();
+        juce::TemporaryFile fixture(
+            File::getSpecialLocation(File::tempDirectory).getChildFile("qianzou-test-fixture"));
         require(fixture.getFile().createDirectory().wasOk(), "Create private fixture directory");
+        testDiagnostics::begin("Mixer stress fixture");
         if(argc>1 && std::string_view(argv[1])=="--mixer-case") {
             checks += qianzou::ui::mixerStressChecks(fixture.getFile(), argc>2 ? String(argv[2]) : String{});
             std::cout << checks << " checks passed\n"; return 0;
         }
         checks += qianzou::ui::mixerStressChecks(fixture.getFile(), {});
+        testDiagnostics::begin("crash diagnostics");
+        diagnosticsTests();
+        auto suite = [&](const char *name, auto fn) {
+            testDiagnostics::begin(name);
+            checks += fn(fixture.getFile());
+        };
+        testDiagnostics::begin("parallel cache writes");
         parallelCacheWrites(fixture.getFile());
-        checks += m10Tests(fixture.getFile());
-        checks += soundTests(fixture.getFile());
-        checks += localeLayoutTests(fixture.getFile());
-        checks += xiaoGuoQiChuanJieTests(fixture.getFile());
-        checks += finishTests(fixture.getFile());
+        suite("M10", m10Tests);
+        suite("sound", soundTests);
+        suite("locale layout", localeLayoutTests);
+        suite("FX chains", xiaoGuoQiChuanJieTests);
+        suite("project finishing", finishTests);
+        testDiagnostics::begin("classifier");
         classifierTests();
+        testDiagnostics::begin("table defaults");
         tableDefaults(fixture.getFile());
+        testDiagnostics::begin("analysis");
         analysisTests(fixture.getFile());
-        checks += processingTests(fixture.getFile());
-        checks += hunYinQiTests(fixture.getFile());
-        checks += musicTests(fixture.getFile());
-        checks += dengHuaQiTests(fixture.getFile());
+        suite("processing", processingTests);
+        suite("Mixer", hunYinQiTests);
+        suite("music", musicTests);
+        suite("EQ", dengHuaQiTests);
+        testDiagnostics::begin("fixture cleanup");
         std::cout << checks << " checks passed\n";
         return 0;
     } catch (const std::exception &e) {
-        std::cerr << "FAILED after " << checks << " checks: " << e.what() << "\n";
+        std::cerr << "FAILED in " << testDiagnostics::current() << " after " << checks << " checks: " << e.what() << "\n";
+        return 1;
+    } catch (...) {
+        std::cerr << "FAILED in " << testDiagnostics::current() << " with an unknown exception\n";
         return 1;
     }
 }

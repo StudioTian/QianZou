@@ -18,6 +18,8 @@ class HunYinQiPlayer final : private juce::AudioIODeviceCallback {
     ~HunYinQiPlayer() override;
     void update(std::shared_ptr<const HunYinQiSection>, const HunYinQiDesk &, double panLaw, MonitorSettings);
     void updateMatches(std::shared_ptr<const HunYinQiSection>);
+    void updateChannels(std::shared_ptr<const HunYinQiSection>, const HunYinQiDesk &, const std::set<int> &,
+                        bool hasSolo, double panLaw, MonitorSettings);
     juce::Result play();
     void stop();
     void seek(double seconds);
@@ -35,21 +37,25 @@ class HunYinQiPlayer final : private juce::AudioIODeviceCallback {
     struct Route {
         int index = -1;
         double l = 1, r = 1, fader = 1;
-        bool selected = false;
+        bool solo = false;
         double yinLiangPiPei = 1;
     };
     struct Readout {
         std::array<std::atomic<float>, 2> pk{}, rms{};
     };
     struct Routing {
-        std::vector<Route> routes;
         std::vector<int> routeAtStrip;
         StringArray names;
         std::vector<std::shared_ptr<Readout>> meters;
     };
     struct Scene {
+        static constexpr size_t pageSize = 32;
+        using Page = std::array<Route, pageSize>;
         std::shared_ptr<const HunYinQiSection> section;
         std::shared_ptr<const Routing> routing;
+        std::vector<std::shared_ptr<Page>> channels;
+        int selected = -1;
+        bool hasSolo = false;
         MonitorSettings controls;
         double master = 1;
     };
@@ -73,7 +79,7 @@ class HunYinQiPlayer final : private juce::AudioIODeviceCallback {
     std::unique_ptr<juce::AudioDeviceManager> devices;
     static constexpr int capacity = 32768;
     juce::AbstractFifo fifo{capacity};
-    std::array<Frame, capacity> history{};
+    std::unique_ptr<Frame[]> history = std::make_unique<Frame[]>(capacity);
     double deviceRate = 48000;
     HunYinQiMeter accumulator;
     std::atomic<double> liveRate{48000};

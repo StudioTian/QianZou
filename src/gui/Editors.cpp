@@ -46,9 +46,12 @@ const Track *EditorPanel::selected() const {
     return ctx.review.tracks.empty() ? nullptr : &ctx.review.tracks.front();
 }
 bool EditorPanel::dirty() const {
-    return !sameDecision(draft, ctx.state);
+    return !sameDecision(stateForSave(), ctx.state);
 }
-bool EditorPanel::apply() { return !dirty() || !ctx.commit || ctx.commit(ctx.state, draft); }
+bool EditorPanel::apply() {
+    auto edited = stateForSave();
+    return sameDecision(edited, ctx.state) || !ctx.commit || ctx.commit(ctx.state, edited);
+}
 bool EditorPanel::save() {
     bool ok = apply();
     if (!ok)
