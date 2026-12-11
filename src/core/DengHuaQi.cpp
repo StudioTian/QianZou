@@ -258,32 +258,35 @@ const Signal &halfband() {
     }();
     return h;
 }
+template <typename Sample>
+inline double halfbandPairs(Sample sample) {
+    const auto &taps = halfband();
+    double sums[4]{};
+    for (int j = 0; j < 16; j += 4)
+        for (int k = 0; k < 4; ++k) sums[k] += taps[2 * (j + k)] * sample(j + k);
+    return sums[0] + sums[1] + sums[2] + sums[3];
+}
 Signal twice(const Signal &in) {
-    auto &h = halfband();
     Signal out(in.size() * 2);
-    for (size_t i = 0; i < in.size(); ++i) {
+    auto at = [&](int64_t i) { return i >= 0 && i < int64_t(in.size()) ? in[i] : 0.; };
+    for (int64_t i = 0; i < int64_t(in.size()); ++i) {
         out[2 * i] = in[i];
-        double v = 0;
-        for (int k = -31; k <= 31; k += 2) {
-            auto j = (int64_t)i + (1 - k) / 2;
-            if (j >= 0 && j < (int64_t)in.size())
-                v += h[k + 31] * in[(size_t)j];
-        }
-        out[2 * i + 1] = 2 * v;
+        double odd = i >= 15 && i + 16 < int64_t(in.size())
+            ? halfbandPairs([&](int k) { return in[i + 16 - k] + in[i - 15 + k]; })
+            : halfbandPairs([&](int k) { return at(i + 16 - k) + at(i - 15 + k); });
+        out[2 * i + 1] = 2 * odd;
     }
     return out;
 }
 Signal half(const Signal &in) {
-    auto &h = halfband();
     Signal out(in.size() / 2);
-    for (size_t i = 0; i < out.size(); ++i) {
-        double v = .5 * in[2 * i];
-        for (int k = -31; k <= 31; k += 2) {
-            auto j = (int64_t)(2 * i) + k;
-            if (j >= 0 && j < (int64_t)in.size())
-                v += h[k + 31] * in[(size_t)j];
-        }
-        out[i] = v;
+    auto at = [&](int64_t i) { return i >= 0 && i < int64_t(in.size()) ? in[i] : 0.; };
+    for (int64_t i = 0; i < int64_t(out.size()); ++i) {
+        auto p = 2 * i;
+        double odd = p >= 31 && p + 31 < int64_t(in.size())
+            ? halfbandPairs([&](int k) { return in[p - 31 + 2*k] + in[p + 31 - 2*k]; })
+            : halfbandPairs([&](int k) { return at(p - 31 + 2*k) + at(p + 31 - 2*k); });
+        out[i] = .5 * in[p] + odd;
     }
     return out;
 }

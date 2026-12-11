@@ -4,33 +4,32 @@ namespace qianzou::ui {
 namespace {
 bool ready(auto &f) { return f.valid() && f.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }
 bool mergeChanges(const var &base, const var &edited, var &current) {
-    if (juce::JSON::toString(base, true) == juce::JSON::toString(edited, true))
-        return true;
-    // JUCE arrays satisfy isObject() but have no named properties. Merge them as complete values.
+    if (sameDecision(base, edited)) return true;
     if (!edited.getDynamicObject() || (!base.getDynamicObject() && !base.isVoid())) {
-        if (juce::JSON::toString(current, true) != juce::JSON::toString(base, true) &&
-            juce::JSON::toString(current, true) != juce::JSON::toString(edited, true))
-            return false;
+        if (!sameDecision(current, base) && !sameDecision(current, edited)) return false;
         current = edited.clone();
         return true;
     }
-    if (!current.getDynamicObject()) {
-        if (!current.isVoid() || base.getDynamicObject()) return false;
-        current = object();
-    }
+    if (!current.getDynamicObject() && (!current.isVoid() || base.getDynamicObject())) return false;
+    auto merged = copyObject(current);
+    std::map<String, const var *> original;
+    if (auto *obj = base.getDynamicObject())
+        for (auto &p : obj->getProperties())
+            original.emplace(p.name.toString(), &p.value);
     for (auto &p : edited.getDynamicObject()->getProperties()) {
+        auto old = original.extract(p.name.toString());
+        const var before = old.empty() ? var{} : *old.mapped();
+        if (sameDecision(before, p.value)) continue;
         auto c = current[p.name];
-        if (!mergeChanges(base[p.name], p.value, c))
-            return false;
-        put(current, p.name, c);
+        if (!mergeChanges(before, p.value, c)) return false;
+        put(merged, p.name, c);
     }
-    if (auto *b = base.getDynamicObject())
-        for (auto &p : b->getProperties())
-            if (!edited.hasProperty(p.name)) {
-                if (juce::JSON::toString(current[p.name], true) != juce::JSON::toString(p.value, true))
-                    return false;
-                current.getDynamicObject()->removeProperty(p.name);
-            }
+    for (auto &[key, before] : original) {
+        juce::Identifier name(key);
+        if (!sameDecision(current[name], *before)) return false;
+        merged.getDynamicObject()->removeProperty(name);
+    }
+    current = std::move(merged);
     return true;
 }
 class ProgressPanel final : public juce::Component, private juce::Timer {
@@ -75,29 +74,64 @@ class ProgressPanel final : public juce::Component, private juce::Timer {
     }
 };
 } // namespace
+Workbench::StateWriter::StateWriter()
+    : worker([this] {
+          std::unique_lock lock(mutex);
+          for (;;) {
+              wake.wait(lock, [&] { return stopping || !pending.empty(); });
+              if (pending.empty()) return;
+              auto item = pending.extract(pending.begin());
+              writing = true;
+              lock.unlock();
+              if (!saveState(File(item.key()), item.mapped())) error = true;
+              lock.lock();
+              writing = false;
+              wake.notify_all();
+          }
+      }) {}
+Workbench::StateWriter::~StateWriter() {
+    {
+        std::lock_guard lock(mutex);
+        stopping = true;
+    }
+    wake.notify_all();
+    worker.join();
+}
+void Workbench::StateWriter::submit(const File &file, var state) {
+    {
+        std::lock_guard lock(mutex);
+        pending[file.getFullPathName()] = std::move(state);
+    }
+    wake.notify_all();
+}
+void Workbench::StateWriter::flush() {
+    std::unique_lock lock(mutex);
+    wake.wait(lock, [&] { return pending.empty() && !writing; });
+}
 void Workbench::requestPlan() {
     ++revision;
     ++auditionRevision;
     pendingAudition = {};
     replanPending = true;
     message = "Applying changes…"_js;
-    pollProcessing();
+    currentPlan = revision;
+    planDue = juce::Time::getMillisecondCounterHiRes() + 120;
     repaint(statusBox);
 }
 bool Workbench::commitDraft(const var &base, const var &edit) {
     if (!hasSession() || !analysed)
         return false;
-    auto next = opened.state.clone();
+    auto next = opened.state;
     if (!mergeChanges(base, edit, next)) {
         message = "This setting changed in another editor. Reopen to use the latest value.";
         return false;
     }
-    if (!saveState(stateFile(settings, opened.session), next) ||
+    if (!sameDecision(base["sessionOptions"], edit["sessionOptions"]) &&
         !saveWorkflow(settings, base["sessionOptions"], edit["sessionOptions"]))
         return false;
-    opened.state = next;
-    requestPlan();
-    return true;
+    auto before = opened.state;
+    opened.state = std::move(next);
+    return finishEdit(true, before);
 }
 void Workbench::editOperation(String name, String key, var changes) {
     if (!analysed || busy())
@@ -105,9 +139,10 @@ void Workbench::editOperation(String name, String key, var changes) {
     auto *t = track(name);
     if (!t)
         return;
-    auto next = opened.state.clone();
+    auto next = copyObject(opened.state);
     if((t->fxCopy && key!="kuanDu" && key!="xiaoGuoQiChuanJie")||(t->parent.isNotEmpty()&&key=="duiQi"))return;
-    if(key=="tiaoPingQi"){editTiaoPingQi(next,opened.result,*t,changes);commitDraft(opened.state,next);return;}
+    if(key=="tiaoPingQi") editTiaoPingQi(next,opened.result,*t,changes);
+    else
     for (auto &other : opened.result.tracks) {
         bool sharedHP =
             key == "hpf" && other.sourceGroup == t->sourceGroup && types()[t->classification.type].name != "Kick";
@@ -122,7 +157,9 @@ void Workbench::editOperation(String name, String key, var changes) {
             entry.getDynamicObject()->removeProperty(key);
         put(next, other.name, entry);
     }
-    commitDraft(opened.state, next);
+    auto before = opened.state;
+    opened.state = std::move(next);
+    finishEdit(true, before);
 }
 EditorContext Workbench::editorContext() {
     auto self = SafePointer<Workbench>(this);
@@ -131,7 +168,7 @@ EditorContext Workbench::editorContext() {
             opened.session,
             opened.result,
             settings,
-            opened.state.clone(),
+            opened.state,
             selectedName,
             [self, id](const var &base, const var &edit) {
                 return self && self->opened.session.source == id && self->commitDraft(base, edit);
@@ -144,12 +181,17 @@ EditorContext Workbench::editorContext() {
                 if (self && self->opened.session.source == id)
                     self->prepareListen(t, r, processed, matched, loop, true);
             },
-            [self, id](const var &draft) {
+            [self, id, opening = opened.result, revision = revision](const Review *prepared) {
                 if (!self || self->opened.session.source != id || !self->analysed)
                     return;
-                self->opened.result = review(self->opened.session, self->opened.data, self->settings.aliases,
-                                             draft.isObject() ? draft : self->opened.state);
-                self->rebuild(self->selectedName);
+                if (!prepared && self->revision != revision) {
+                    self->requestPlan();
+                    return;
+                }
+                self->opened.result = prepared ? *prepared : opening;
+                self->table.rebuild(self->hideInactive, self->selectedName);
+                if (self->warningsWindow) self->warningsWindow->content->update(self->opened.result);
+                self->repaint();
             },
             [self](const Settings &s) {
                 if (!self)
@@ -239,7 +281,7 @@ void Workbench::startRender(const RenderOptions &opts) {
                     needsPlan = replanPending || planning.valid(), prefs = settings, opts]() mutable {
                        if (needsPlan) {
                            r = review(s, d, prefs.aliases, state);
-                           analyseMusic(s, r, prefs, state,
+                           if (musicInputsChanged(s,r)) analyseMusic(s, r, prefs, state,
                                         [this] { return cancelRender.load() || stopping.load(); });
                        }
                        return renderSession(
@@ -270,6 +312,7 @@ void Workbench::startRender(const RenderOptions &opts) {
     refresh();
 }
 void Workbench::pollProcessing() {
+    if (saves.error.exchange(false)) message = "Could not save session decisions";
     if (ready(planning)) {
         try {
             auto [result, measures] = planning.get();
@@ -286,14 +329,15 @@ void Workbench::pollProcessing() {
             message = e.what();
         }
     }
-    if (replanPending && !planning.valid() && analysed) {
+    if (replanPending && !planning.valid() && analysed && juce::Time::getMillisecondCounterHiRes() >= planDue) {
         replanPending = false;
         planningRevision = revision;
         planning = std::async(std::launch::async, [this, s = opened.session, d = opened.data, prefs = settings,
-                                                   state = opened.state.clone()]() mutable {
+                                                   snapshot = opened.state, version = revision]() mutable {
+            auto state = snapshot.clone();
             resolveChains(state,prefs);
             auto r = review(s, d, prefs.aliases, state);
-            analyseMusic(s, r, prefs, state, [this] { return stopping.load(); });
+            if (version == currentPlan && musicInputsChanged(s,r)) analyseMusic(s, r, prefs, state, [this, version] { return stopping || currentPlan != version; });
             return std::pair{std::move(r), std::move(s.musicalAnalysis)};
         });
     }

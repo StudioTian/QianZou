@@ -19,7 +19,7 @@ try {
     }
     $env:VSLANG = '1033'
     $env:Path = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer;$env:Path"
-    & cmd.exe /d /c "call `"$vcvars`" -arch=$Arch -host_arch=$hostArch && cmake --preset windows-$Arch && cmake --build $buildDir --target QianZou qianzou_tests qianzou_snapshot --parallel 4"
+    & cmd.exe /d /c "call `"$vcvars`" -arch=$Arch -host_arch=$hostArch && cmake --preset windows-$Arch && cmake --build $buildDir --target QianZou qianzou_tests qianzou_snapshot qianzou_stress --parallel 4"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     $env:Path = $originalPath

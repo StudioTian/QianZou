@@ -265,6 +265,7 @@ XiaoGuoQiChuanJieResult processXiaoGuoQiChuanJie(Audio &a, double rate, const va
     XiaoGuoQiChuanJieResult r;
     if (a.empty() || a[0].empty() || !chain["enabled"] || !chain["plugins"].size())
         return r;
+    const auto inputFrames = a.front().size();
     try {
         int nc = (int)a.size();
         if (nc > 2)
@@ -274,8 +275,11 @@ XiaoGuoQiChuanJieResult processXiaoGuoQiChuanJie(Audio &a, double rate, const va
         put(setup, "referenceTrim", xiaoGuoQiChuanJieInputTrim(a, chain));
         XiaoGuoQiChuanJieHost host(setup, rate, nc);
         r.latency = host.latency;
-        size_t inputFrames = a[0].size(), n = inputFrames + (size_t)std::llround(rate * xiaoGuoQiChuanJieTailSeconds(chain));
-        Audio out(nc, std::vector<double>(n));
+        size_t n = inputFrames + (size_t)std::llround(rate * xiaoGuoQiChuanJieTailSeconds(chain));
+        for (auto &channel : a) {
+            channel.reserve(n);
+            channel.resize(n);
+        }
         double inPower = 0, outPower = 0;
         std::array<float, wire::frames * 2> samples{};
         for (size_t pos = 0; pos < n + r.latency; pos += wire::frames) {
@@ -294,14 +298,13 @@ XiaoGuoQiChuanJieResult processXiaoGuoQiChuanJie(Audio &a, double rate, const va
                         double y = samples[c * wire::frames + i];
                         if (!std::isfinite(y))
                             throw std::runtime_error("Non-finite plugin output");
-                        out[c][pos + i - r.latency] = y;
+                        a[c][pos + i - r.latency] = y;
                         outPower += y * y;
                     }
         }
         auto status = host.health();
         auto silent = status["silent"].toString();
         r.notice = status["restore"].toString();
-        a = std::move(out);
         if (silent.isNotEmpty())
             r.notice = silent;
         else if (inPower > 1e-10 && outPower < inPower * 1.e-14)
@@ -309,8 +312,10 @@ XiaoGuoQiChuanJieResult processXiaoGuoQiChuanJie(Audio &a, double rate, const va
     } catch (const std::exception &e) {
         if (cancel && cancel())
             throw;
-        for (auto &ch : a)
+        for (auto &ch : a) {
+            ch.resize(inputFrames);
             std::fill(ch.begin(), ch.end(), 0.);
+        }
         r.notice = chain["name"].toString() + " silenced: " + String::fromUTF8(e.what());
     }
     return r;

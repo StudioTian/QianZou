@@ -13,7 +13,7 @@ constexpr PageName pageNames[]{
 static_assert(std::size(pageNames) == static_cast<size_t>(Page::cuHun) + 1);
 }
 String pageTitle(Page p) { return pageNames[static_cast<size_t>(p)].label; }
-EditorPanel::EditorPanel(EditorContext c, Page p) : ctx(std::move(c)), page(p), draft(ctx.state.clone()) {
+EditorPanel::EditorPanel(EditorContext c, Page p) : ctx(std::move(c)), page(p), draft((p == Page::hunYinQi || p == Page::cuHun) ? copyObject(ctx.state) : ctx.state.clone()) {
     if (!draft.isObject())
         draft = object();
     for (juce::Component *comp : std::initializer_list<juce::Component *>{&status, &discard, &accept})
@@ -33,7 +33,7 @@ EditorPanel::EditorPanel(EditorContext c, Page p) : ctx(std::move(c)), page(p), 
 }
 void EditorPanel::inform(String s) { status.setText(s, juce::dontSendNotification); }
 void EditorPanel::write(const String &entry, const String &key, const var &v) {
-    auto obj = draft.getProperty(entry, var{});
+    auto obj = copyObject(draft.getProperty(entry, var{}));
     if (!obj.isObject())
         obj = object();
     put(obj, key, v);
@@ -46,7 +46,7 @@ const Track *EditorPanel::selected() const {
     return ctx.review.tracks.empty() ? nullptr : &ctx.review.tracks.front();
 }
 bool EditorPanel::dirty() const {
-    return juce::JSON::toString(draft, true) != juce::JSON::toString(ctx.state, true);
+    return !sameDecision(draft, ctx.state);
 }
 bool EditorPanel::apply() { return !dirty() || !ctx.commit || ctx.commit(ctx.state, draft); }
 bool EditorPanel::save() {

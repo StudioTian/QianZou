@@ -180,9 +180,9 @@ class ProcessCard final : public juce::Component {
     Change change;
     std::function<void()> details;
     void show(const var &operation) {
-        if (juce::JSON::toString(operation, true) == signature)
-            return;
-        signature = juce::JSON::toString(operation, true);
+        auto nextSignature = juce::JSON::toString(operation, true);
+        if (nextSignature == signature) return;
+        signature = std::move(nextSignature);
         op = operation;
         invert.setVisible(false);
         switches.clear();

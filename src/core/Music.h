@@ -15,6 +15,8 @@ struct BeatGrid {
 BeatGrid beatGrid(const var &music, bool includeVariable = false);
 var sessionMarkers(const var &music, const var &mix);
 var readDocuments(const Session &);
+String documentSignature(const Session &);
+bool musicInputsChanged(const Session &, const Review &);
 String documentText(const File &);
 var parseNotes(String);
 var musicalDecisions(const var &analysis, const var &state);

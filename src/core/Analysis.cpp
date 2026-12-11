@@ -90,13 +90,31 @@ class TruePeak {
     }
     std::array<double, taps * 2> history{};
     int cursor = 0;
+    double chunkMax = 0, previousMax = 0;
 
   public:
     double peak = 0;
     void tick(double x) {
         history[cursor] = history[cursor + taps] = x;
-        if (++cursor == taps) cursor = 0;
+        chunkMax = std::max(chunkMax, std::abs(x));
+        double bound = std::max(previousMax, chunkMax);
+        if (++cursor == taps) {
+            cursor = 0;
+            previousMax = chunkMax;
+            chunkMax = 0;
+        }
         peak = std::max(peak, std::abs(x));
+        static const double gainBound = [] {
+            double maximum = 0;
+            for (const auto &phase : kernel()) {
+                double sum = 0;
+                for (auto tap : phase)
+                    sum += std::abs(tap);
+                maximum = std::max(maximum, sum);
+            }
+            return maximum * (1. + 1.e-12);
+        }();
+        if (bound * gainBound <= peak) return;
         for (const auto &phase : kernel()) {
             double value = std::inner_product(phase.begin(), phase.end(), history.begin() + cursor, 0.);
             peak = std::max(peak, std::abs(value));
@@ -583,7 +601,7 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
     if (!saveJson(cacheFile(file, cache), v)) put(v, "cacheError", "Cannot save analysis cache");
     return v;
 }
-Levels measure(const Audio &audio, double rate) {
+Levels measure(const Audio &audio, double rate, bool measureTruePeak) {
     Levels m;
     if (audio.empty() || audio.front().empty())
         return m;
@@ -600,9 +618,9 @@ Levels measure(const Audio &audio, double rate) {
             double x = channel[i], y = b.tick(a.tick(x));
             plain[i / hop] += x * x / audio.size();
             weighted[i / hop] += weight * y * y;
-            tp.tick(x);
+            if (measureTruePeak) tp.tick(x);
         }
-        tp.finish();
+        if (measureTruePeak) tp.finish();
         peak = std::max(peak, tp.peak);
     }
     for (size_t i = 0; i < plain.size(); ++i) {
@@ -669,6 +687,9 @@ struct HunYinQiMeter::Data {
             tp = std::max(tp, peaks[c].peak);
             ++c;
         }
+        finishSample();
+    }
+    void finishSample() {
         if (++n < hop)
             return;
         hops.push_back(energy / n);
@@ -707,6 +728,16 @@ HunYinQiMeter::~HunYinQiMeter() = default;
 void HunYinQiMeter::reset(double rate) { data = std::make_unique<Data>(rate); }
 void HunYinQiMeter::setBallistics(int ms) { data->setBallistics(ms); }
 void HunYinQiMeter::push(double l, double r, double preFaderPower) { data->sample(l, r, preFaderPower); }
+void HunYinQiMeter::pushLoudness(const Audio &audio) {
+    if (audio.empty()) return;
+    auto *right = audio.size() > 1 ? audio[1].data() : nullptr;
+    for (size_t i = 0; i < audio.front().size(); ++i) {
+        double l = data->passes[0].tick(data->shelves[0].tick(audio[0][i]));
+        double r = right ? data->passes[1].tick(data->shelves[1].tick(right[i])) : 0.;
+        data->energy += l * l + r * r;
+        data->finishSample();
+    }
+}
 void HunYinQiMeter::decay(double seconds) {
     double factor = std::exp(-std::max(0., seconds) * 1000. / data->ballisticsMs);
     data->masterPower *= factor;

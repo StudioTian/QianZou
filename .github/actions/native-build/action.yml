@@ -71,6 +71,8 @@ runs:
         & "./$dir/qianzou_tests.exe"
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         & "./$dir/qianzou_snapshot.exe" "$env:RUNNER_TEMP/snapshots"
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        & "./$dir/qianzou_stress.exe" --tracks 500 --seconds 8
         exit $LASTEXITCODE
     - name: macOS or Linux headless checks
       if: runner.os != 'Windows' && runner.arch == inputs.arch
@@ -81,7 +83,9 @@ runs:
         if [[ "$RUNNER_OS" == Linux ]]; then
           xvfb-run -a "build/linux-$ARCH/qianzou_tests"
           xvfb-run -a "build/linux-$ARCH/qianzou_snapshot" "$RUNNER_TEMP/snapshots"
+          (ulimit -Sn 256 && xvfb-run -a "build/linux-$ARCH/qianzou_stress" --tracks 500 --seconds 8)
         else
           "build/macos-$ARCH/qianzou_tests"
           "build/macos-$ARCH/qianzou_snapshot" "$RUNNER_TEMP/snapshots"
+          (ulimit -Sn 256 && "build/macos-$ARCH/qianzou_stress" --tracks 500 --seconds 8)
         fi

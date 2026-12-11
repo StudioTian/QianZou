@@ -555,17 +555,23 @@ int soundTests(const File&);
 int localeLayoutTests(const File&);
 int xiaoGuoQiChuanJieTests(const File&);
 int m10Tests(const File&);
-int main() {
+namespace qianzou::ui { int mixerStressChecks(const File &, String); }
+int main(int argc,char **argv) {
 #if defined(_WIN32)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 #endif
 
     juce::TemporaryFile fixture(
-        File::getSpecialLocation(File::currentExecutableFile).getSiblingFile("qianzou-test-fixture"));
+        File::getSpecialLocation(File::tempDirectory).getChildFile("qianzou-test-fixture"));
     try {
         classifierLocaleTests();
         initialiseConsoleApp();
         require(fixture.getFile().createDirectory().wasOk(), "Create private fixture directory");
+        if(argc>1 && std::string_view(argv[1])=="--mixer-case") {
+            checks += qianzou::ui::mixerStressChecks(fixture.getFile(), argc>2 ? String(argv[2]) : String{});
+            std::cout << checks << " checks passed\n"; return 0;
+        }
+        checks += qianzou::ui::mixerStressChecks(fixture.getFile(), {});
         parallelCacheWrites(fixture.getFile());
         checks += m10Tests(fixture.getFile());
         checks += soundTests(fixture.getFile());

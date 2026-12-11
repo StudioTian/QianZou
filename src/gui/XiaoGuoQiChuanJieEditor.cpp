@@ -346,8 +346,8 @@ class Chains final : public EditorPanel, private juce::Timer {
             auto e = slot();
             if (e.isObject()) {
                 put(e, "bypass", !static_cast<bool>(e["bypass"]));
+                skip.setToggleState(e["bypass"], silent);
                 edited();
-                showSlot();
             }
         };
         os.onChange = [this] {
@@ -361,6 +361,7 @@ class Chains final : public EditorPanel, private juce::Timer {
         editor.onClick = [this] {
             action([&] {
                 ensureHost();
+                finishSettings();
                 capture();
                 nativeState = juce::JSON::toString(host->state()["plugins"], true);
                 host->editor(nativeIndex>=0?0:slots.getSelectedId()-1);
@@ -423,6 +424,7 @@ class Chains final : public EditorPanel, private juce::Timer {
                 int index = slots.getSelectedId() - 1;
                 if (index < 0)
                     return;
+                finishSettings();
                 host->editor(nativeIndex>=0?0:index);
                 auto snapshot = host->state()["plugins"];
                 nativeState = juce::JSON::toString(snapshot, true);
@@ -441,6 +443,7 @@ class Chains final : public EditorPanel, private juce::Timer {
         };
         suggest.onClick = [this] {
             action([&] {
+                finishSettings();
                 auto captured = host ? host->state() : chain;
                 juce::Array<var> macros;
                 for (int m = 0; m < 6; ++m) {
@@ -713,7 +716,7 @@ class Chains final : public EditorPanel, private juce::Timer {
         editor{"Open plugin editor"}, play{"Play section"}, before{"BEFORE"}, yinLiangPiPei{"GAIN MATCH"},
         assign{"Map parameter"}, learn{"Learn from editor"}, suggest{"Auto mappings"}, clear{"Clear mappings"},
         measure{"Measure chain"}, autoBaoHeTianMiDian{"Use recommended drive"}, useBaoHeTianMiDian{"Apply proposed gain"};
-    Audio listeningInput;
+    std::shared_ptr<const Audio> listeningInput = std::make_shared<Audio>();
     OriginalPlayer localPlayer;
     std::shared_ptr<const Audition> localBuffers;
     var localMeters() const {
@@ -723,7 +726,7 @@ class Chains final : public EditorPanel, private juce::Timer {
         auto end=std::max<int64_t>(0,std::llround((localPlayer.position()-pair.start)*pair.rate));
         auto meter=object();
         for(bool output:{false,true}){
-            auto& source=output?wet:listeningInput;
+            auto& source=output?wet:*listeningInput;
             if(source.empty() || source.front().empty())continue;
             double amp=output && b?pair.yinLiangPiPeiGain:1.;
             Audio segment(source.size(),std::vector<double>(2048));
@@ -749,11 +752,11 @@ class Chains final : public EditorPanel, private juce::Timer {
     }
     void prepareBanks() {
         ++localRevision;
-        if(localJob.valid() || listeningInput.empty())return;
+        if(localJob.valid() || listeningInput->empty())return;
         preparingRevision=localRevision;
         localJob=std::async(std::launch::async,[input=listeningInput,c=chain.clone(),i=slots.getSelectedId()-1,
                                                 bypass=before.getToggleState(),matched=yinLiangPiPei.getToggleState(),start=sectionStart]() mutable {
-            auto p=std::make_shared<Audition>();p->rate=48000;p->start=start;p->before=input;p->after=input;
+            auto p=std::make_shared<Audition>();p->rate=48000;p->start=start;p->before=*input;p->after=*input;
             if(!bypass){
                 auto e=juce::isPositiveAndBelow(i,c["plugins"].size())?c["plugins"][i]:var{};
                 bool sat=e["builtin"].toString()=="baoHeQi";
@@ -764,13 +767,27 @@ class Chains final : public EditorPanel, private juce::Timer {
                 auto loud=[&](const Audio& x){auto m=qianzou::measure(x,p->rate);return m.integrated>-100.?m.integrated:m.rms;};
                 auto first=loud(p->before);
                 p->yinLiangPiPeiGain=std::pow(10.,std::clamp(first-loud(p->after),-36.,36.)/20.);
-                if(matched){auto trim=std::pow(10.,std::clamp(loud(input)-first,-36.,36.)/20.);
+                if(matched){auto trim=std::pow(10.,std::clamp(loud(*input)-first,-36.,36.)/20.);
                     for(auto* a:{&p->before,&p->after})for(auto& lane:*a)for(auto& x:lane)x*=trim;}
             }
             return p;
         });
     }
-    std::unique_ptr<XiaoGuoQiChuanJieHost> host;
+    std::shared_ptr<XiaoGuoQiChuanJieHost> host, configuring;
+    std::future<void> settingsJob;
+    bool settingsDirty = false;
+    void finishSettings() {
+        if (!settingsJob.valid()) return;
+        auto previous = std::exchange(configuring, {});
+        if (previous == host)
+            settingsJob.get();
+        else {
+            try {
+                settingsJob.get();
+            } catch (const std::exception &) {
+            }
+        }
+    }
     bool playing = false, watchEditor = false, learning = false;
     var lastParams;
     String nativeState;
@@ -860,6 +877,7 @@ class Chains final : public EditorPanel, private juce::Timer {
     }
     void capture() {
         if (host && watchEditor) {
+            finishSettings();
             auto v = host->state();
             auto changed = juce::JSON::toString(v["plugins"], true);
             if (changed == nativeState)
@@ -896,23 +914,24 @@ class Chains final : public EditorPanel, private juce::Timer {
         if (host)
             action([&] { capture(); });
         host.reset();
+        settingsDirty=false;
         nativeIndex=-1;
         playing = watchEditor = learning = false;
         play.setButtonText("Play section");
     }
-    var listeningChain() const {
+    var listeningChain(bool trim = true) const {
         auto v = chain.clone();
         put(v, "listenBefore", before.getToggleState());
         put(v, "listenMatch", yinLiangPiPei.getToggleState());
         put(v, "monitorDb", monitor.getValue());
         put(v, "resolution", 3 << (resolution.getSelectedId() - 1));
-        put(v, "referenceTrim", xiaoGuoQiChuanJieInputTrim(listeningInput, chain));
+        if (trim) put(v, "referenceTrim", xiaoGuoQiChuanJieInputTrim(*listeningInput, chain));
         return v;
     }
     void ensureHost() {
         if (!host) {
             auto *t = track();
-            hostChannels = !listeningInput.empty()            ? (int)listeningInput.size()
+            hostChannels = !listeningInput->empty()            ? (int)listeningInput->size()
                            : !t                               ? 2
                            : t->parent.isNotEmpty()           ? (t->stereoCopy ? 2 : 1)
                            : t->plan.hasProperty("joinTrack") ? 2
@@ -925,13 +944,21 @@ class Chains final : public EditorPanel, private juce::Timer {
                 if(nativeIndex<0 || slot()["builtin"].toString()=="baoHeQi")throw std::runtime_error("Select a VST3 slot");
                 layout=xiaoGuoQiChuanJieDefaults();put(layout,"plugins",juce::Array<var>{slot()});put(layout,"enabled",true);
             }
-            host = std::make_unique<XiaoGuoQiChuanJieHost>(layout, 48000, hostChannels, nativeIndex<0);
+            host = std::make_shared<XiaoGuoQiChuanJieHost>(layout, 48000, hostChannels, nativeIndex<0);
         }
     }
     void updateHost() {
         if(playing && hasBaoHeQi(chain)){prepareBanks();return;}
-        if (host && nativeIndex<0)
-            action([&] { host->configure(listeningChain()); });
+        if (!host || nativeIndex >= 0) return;
+        settingsDirty = true;
+        if (settingsJob.valid()) return;
+        settingsDirty = false;
+        configuring = host;
+        settingsJob = std::async(std::launch::async, [target = host, settings = listeningChain(false),
+                                                      input = listeningInput]() mutable {
+            put(settings, "referenceTrim", xiaoGuoQiChuanJieInputTrim(*input, settings));
+            target->configure(settings);
+        });
     }
     void record() {
         if (editingTrack.isNotEmpty())
@@ -949,7 +976,7 @@ class Chains final : public EditorPanel, private juce::Timer {
     }
     void selectTrack() {
         shutdown();
-        listeningInput.clear();
+        listeningInput = std::make_shared<Audio>();
         if (!track())
             return;
         editingTrack = track()->name;
@@ -1137,12 +1164,12 @@ class Chains final : public EditorPanel, private juce::Timer {
     void timerCallback() override {
         if (audioJob.valid() && audioJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
             action([&] {
-                listeningInput = audioJob.get();
+                listeningInput = std::make_shared<Audio>(audioJob.get());
                 if (listeningId != editingTrack) {
-                    listeningInput.clear();
+                    listeningInput = std::make_shared<Audio>();
                     return;
                 }
-                if (host && !listeningInput.empty() && hostChannels != (int)listeningInput.size())
+                if (host && !listeningInput->empty() && hostChannels != (int)listeningInput->size())
                     shutdown();
                 if(hasBaoHeQi(chain)){
                     playing=true;play.setButtonText("Stop");prepareBanks();return;
@@ -1151,7 +1178,8 @@ class Chains final : public EditorPanel, private juce::Timer {
                 updateHost();
                 if (!host)
                     return;
-                host->listen(listeningInput);
+                finishSettings();
+                host->listen(*listeningInput);
                 playing = true;
                 play.setButtonText("Stop");
                 inform("Real-time listening");
@@ -1178,6 +1206,14 @@ class Chains final : public EditorPanel, private juce::Timer {
                 inform(reading.kind);
                 repaint();
             });
+        if (settingsJob.valid()) {
+            if (settingsJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            action([&] { finishSettings(); });
+            if (settingsDirty) {
+                updateHost();
+                return;
+            }
+        }
         if (watchEditor)
             action([&] { capture(); });
         if (playing && (localBuffers || host))

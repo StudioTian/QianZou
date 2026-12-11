@@ -69,7 +69,41 @@ struct HunYinQiBlock {
     double start = 0, rate = 0;
     size_t frames = 0;
 };
+class MixerPages {
+  public:
+    using Reader = std::function<std::shared_ptr<const HunYinQiBlock>(size_t start, size_t frames)>;
+    struct Offline {
+        std::function<Audio(size_t route, size_t start, size_t frames, bool after)> stem;
+        std::function<Audio(size_t start, size_t frames)> reference;
+    };
+    static std::shared_ptr<MixerPages> stream(size_t pageFrames, size_t total, Reader, Offline = {});
+    const Offline offline;
+    std::shared_ptr<const HunYinQiBlock> firstBlock() const;
+    void refresh();
+    ~MixerPages();
+    std::shared_ptr<const HunYinQiBlock> read(size_t index) const;
+    const HunYinQiBlock *acquire(size_t index, int &slot, bool prefetch = true) noexcept;
+    void release(int slot) noexcept;
+    bool failed() const;
+    const size_t pageFrames;
+
+  private:
+    MixerPages(size_t frames, size_t total, Reader, Offline);
+    struct Data;
+    std::unique_ptr<Data> data;
+};
 struct HunYinQiSection {
+    std::shared_ptr<MixerPages> pages;
+    std::set<String> processed;
+    std::map<String, std::shared_ptr<const std::vector<Clip>>> clips;
+    const std::vector<Clip> &clipsFor(const String &id) const {
+        static const std::vector<Clip> empty;
+        auto it = clips.find(id);
+        return it == clips.end() ? empty : *it->second;
+    }
+    bool preparingAfter = false;
+    File reference;
+    std::vector<double> matchesByRoute;
     String referenceInfo,xiaoGuoQiChuanJieNotice;
     std::vector<double> renderedOverview;
     Stretch stretch;
@@ -79,10 +113,11 @@ struct HunYinQiSection {
     std::map<String, double> levels, matches,monoChanges;
 };
 using SectionUpdate = std::function<void(std::shared_ptr<const HunYinQiSection>)>;
-std::shared_ptr<const HunYinQiSection> prepareSection(const Session &, const Review &, const HunYinQiDesk &,
-                                                 const Settings &, int rate, Stretch,
-                                                 const SectionUpdate &publish = {}, const Cancel &cancel = {},
-                                                 std::function<void(bool)> memoryNotice = {});
+std::shared_ptr<const HunYinQiSection>
+prepareSection(const Session &, const Review &, const HunYinQiDesk &, const Settings &, int rate, Stretch,
+               const SectionUpdate &publish = {}, const Cancel &cancel = {},
+               std::function<void(bool)> memoryNotice = {}, const std::function<void(int)> &channelsPrepared = {},
+               bool live = false, const std::function<StringArray()> &priority = {});
 std::vector<double> songOverview(const Session &, const Review &, const Cancel & = {});
 int mixSampleRate(const Review &);
 File referenceFile(const Session &, const Review &, const HunYinQiDesk &);
@@ -90,8 +125,8 @@ struct Stereo {
     double l = 0, r = 0;
 };
 Stereo panSample(const Audio &, size_t, double left, double right);
-Audio mixSection(const HunYinQiSection &, const HunYinQiDesk &, double law, bool after = true, bool yinLiangPiPei = false);
-double referenceMatch(const HunYinQiSection&,HunYinQiDesk,double law);
+Audio mixSection(const HunYinQiSection &, const HunYinQiDesk &, double law, bool after = true, bool yinLiangPiPei = false, const Cancel &cancel = {});
+double referenceMatch(const HunYinQiSection&,HunYinQiDesk,double law, const Cancel &cancel = {});
 void trimMix(Audio &, int rate);
 enum class OverDecision { lower, asIs, cancel };
 double exportGain(double truePeak, OverDecision);
@@ -105,6 +140,7 @@ class HunYinQiMeter {
     void reset(double rate);
     void setBallistics(int milliseconds);
     void push(double left, double right, double preFaderPower = 0);
+    void pushLoudness(const Audio &);
     void decay(double seconds);
     struct Reading {
         double integrated = silenceDb, shortTerm = silenceDb, rms = silenceDb, peak = silenceDb,

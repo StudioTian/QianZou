@@ -1,0 +1,955 @@
+#include "SnapshotSession.h"
+#include "core/RenderMedia.h"
+#include "core/TiaoPingQi.h"
+#include "core/XiaoGuoQiChuanJie.h"
+#include "gui/ConsoleApp.h"
+#include "gui/Workbench.h"
+#include "gui/HunYinQiPanel.h"
+#include <iostream>
+#include <thread>
+#include <csignal>
+#if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <processsnapshot.h>
+#else
+#include <dirent.h>
+#include <sys/resource.h>
+#endif
+
+namespace qianzou::ui {
+namespace {
+using fixture::require;
+constexpr int rate = 48000, quantum = 512;
+double now() { return juce::Time::getMillisecondCounterHiRes(); }
+
+volatile std::sig_atomic_t interrupted = 0;
+void onSignal(int) { interrupted = 1; }
+void checkSignal() { require(!interrupted, "Interrupted"); }
+uint64_t fileBytes(const File &dir, const String &pattern = "*") {
+    uint64_t total = 0;
+    for (const auto &file : dir.findChildFiles(File::findFiles, true, pattern))
+        total += uint64_t(std::max<juce::int64>(0, file.getSize()));
+    return total;
+}
+int descriptors() {
+#if JUCE_WINDOWS
+    HPSS snapshot{};
+    HPSSWALK marker{};
+    auto process = GetCurrentProcess();
+    if (PssCaptureSnapshot(
+            process, static_cast<PSS_CAPTURE_FLAGS>(PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_NAME_INFORMATION), 0,
+            &snapshot))
+        return -1;
+    int count = 0;
+    if (PssWalkMarkerCreate(nullptr, &marker))
+        count = -1;
+    else {
+        PSS_HANDLE_ENTRY entry{};
+        DWORD status;
+        while ((status = PssWalkSnapshot(snapshot, PSS_WALK_HANDLES, marker, &entry, sizeof(entry))) ==
+               ERROR_SUCCESS)
+            if (entry.TypeName &&
+                std::wstring_view(entry.TypeName, entry.TypeNameLength / sizeof(wchar_t)) == L"File")
+                ++count;
+        if (status != ERROR_NO_MORE_ITEMS) count = -1;
+        PssWalkMarkerFree(marker);
+    }
+    PssFreeSnapshot(process, snapshot);
+    return count;
+#else
+#if JUCE_MAC
+    auto *dir = opendir("/dev/fd");
+#else
+    auto *dir = opendir("/proc/self/fd");
+#endif
+    if (!dir) return -1;
+    int count = -1; // Exclude this directory's descriptor.
+    while (auto *entry = readdir(dir))
+        if (entry->d_name[0] != '.') ++count;
+    closedir(dir);
+    return count;
+#endif
+}
+
+uint64_t peakBytes() {
+#if JUCE_WINDOWS
+    PROCESS_MEMORY_COUNTERS counters{};
+    return GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) ? counters.PeakWorkingSetSize : 0;
+#else
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage)) return 0;
+#if JUCE_MAC
+    return usage.ru_maxrss;
+#else
+    return uint64_t(usage.ru_maxrss) * 1024;
+#endif
+#endif
+}
+
+struct Resources {
+    std::atomic<bool> stop{false}, sampleError{false};
+    std::atomic<int> maximum{0};
+    File root;
+    std::atomic<uint64_t> peakCache{0};
+    explicit Resources(File directory) : root(std::move(directory)) {}
+    void sampleDisk() {
+        uint64_t bytes = 0;
+        for (auto &path : root.findChildFiles(File::findFilesAndDirectories, false)) {
+            if (path.getFileName() == "Session")
+                bytes += fileBytes(path.getChildFile("Report"));
+            else
+                bytes += path.isDirectory() ? fileBytes(path) : uint64_t(path.getSize());
+        }
+        auto old = peakCache.load();
+        while (bytes > old && !peakCache.compare_exchange_weak(old, bytes)) {
+        }
+    }
+    std::thread sampler{[this] {
+        unsigned tick = 0;
+        while (!stop) {
+            if (tick++ % 25 == 0) sampleDisk();
+            int count = descriptors();
+            if (count < 0) sampleError = true;
+            maximum = std::max(maximum.load(), count);
+            juce::Thread::sleep(10);
+        }
+    }};
+    ~Resources() {
+        stop = true;
+        sampler.join();
+    }
+};
+
+var fields(std::initializer_list<std::pair<const char *, var>> pairs) {
+    auto result = object();
+    for (auto &[key, v] : pairs)
+        put(result, key, v);
+    return result;
+}
+
+class OfflineAudioThread final : public juce::Thread {
+  public:
+    explicit OfflineAudioThread(std::function<void()> callback)
+        : Thread("Mixer offline device"), work(std::move(callback)) {}
+    std::future<void> begin() {
+        auto complete = work.get_future();
+        const auto period = 1000. * quantum / rate;
+        auto options = RealtimeOptions{}
+                           .withPeriodMs(period)
+                           .withProcessingTimeMs(period / 4)
+                           .withMaximumProcessingTimeMs(period * 2 / 3);
+        if (!startRealtimeThread(options) && !startThread(Priority::highest))
+            throw std::runtime_error("Cannot start offline audio thread");
+        return complete;
+    }
+    ~OfflineAudioThread() override { waitForThreadToExit(-1); }
+
+  private:
+    std::packaged_task<void()> work;
+    void run() override { work(); }
+};
+
+var writeWave(const File &path, int track, int seconds, int channels) {
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::OutputStream> stream = path.createOutputStream();
+    require(stream != nullptr, "Cannot create stress stem");
+    auto writer = wav.createWriterFor(
+        stream,
+        juce::AudioFormatWriterOptions{}.withSampleRate(rate).withNumChannels(channels).withBitsPerSample(24));
+    require(writer != nullptr, "Cannot initialise WAV");
+    auto stem = fixture::stems[track % std::size(fixture::stems)];
+    stem.hz *= 1. + .0007 * track;
+    juce::Random noise(941 + track);
+    juce::AudioBuffer<float> beat(channels, rate);
+    for (int i = 0; i < rate; ++i) {
+        double t = double(i) / rate;
+        double x = fixture::sample(stem, t, noise.nextDouble() * 2 - 1);
+        x += .006 * std::sin(2 * std::numbers::pi * 60 * t);
+        beat.setSample(0, i, float(x));
+        if (channels == 2)
+            beat.setSample(1, i, float(.78 * x + .08 * std::sin(2 * std::numbers::pi * stem.hz * t)));
+    }
+    for (int s = 0; s < seconds; ++s) {
+        checkSignal();
+        require(writer->writeFromAudioSampleBuffer(beat, 0, rate), "Cannot write stress WAV");
+    }
+    require(writer->flush(), "Stress WAV flush failed");
+    constexpr int bins = 2000;
+    std::array<juce::Range<float>, bins> peaks;
+    for (int i = 0; i < bins; ++i) {
+        peaks[i] = beat.findMinMax(0, i * (rate / bins), rate / bins);
+        if (channels == 2) peaks[i] = peaks[i].getUnionWith(beat.findMinMax(1, i * (rate / bins), rate / bins));
+    }
+    juce::Array<var> low, high;
+    for (int i = 0; i < bins; ++i) {
+        auto start = int(int64_t(i) * seconds % bins);
+        auto range = peaks[start];
+        for (int j = 1; j < std::min(seconds, bins); ++j)
+            range = range.getUnionWith(peaks[(start + j) % bins]);
+        low.add(range.getStart());
+        high.add(range.getEnd());
+    }
+    return fields({{"waveMin", low}, {"waveMax", high}});
+}
+
+struct Fixture {
+    Session session;
+    Review review;
+    std::map<String, var> analysis;
+    Settings settings;
+    var state = object();
+    Fixture(File root, int count, int seconds) : settings(Settings::load(root.getChildFile("profile"))) {
+        session.source = session.trackRoot = root.getChildFile("Session");
+        require(session.source.createDirectory().wasOk(), "Cannot create session");
+        auto bundle = File::getSpecialLocation(File::currentExecutableFile)
+                          .getSiblingFile("QianZouProbe_artefacts/Release/VST3/QianZouProbe.vst3");
+        auto scan = scanVst(bundle, settings);
+        require(scan["entries"].size() > 0, "QianZouProbe scan failed: " + scan["error"].toString());
+        auto probe = scan["entries"][0].clone();
+        put(probe, "os", 4);
+        auto saturation = baoHeQiSlot();
+        put(saturation, "os", 4);
+        auto bank = saturation["A"];
+        put(bank, "drive", 30.);
+        put(bank, "tone", 12.);
+        put(bank, "output", 12.);
+        auto alternate = bank.clone();
+        put(alternate, "character", "Firm");
+        put(saturation, "B", alternate);
+        put(saturation, "bank", "B");
+        auto chain = xiaoGuoQiChuanJieDefaults();
+        put(chain, "enabled", true);
+        put(chain, "gainIn", 24.);
+        put(chain, "tail", 20.);
+        put(chain, "inputMode", "By hits");
+        auto mapping = fields({{"slot", 0}, {"param", "$gain"}, {"min", 0.}, {"max", 24.}});
+        put(chain, "macros", juce::Array<var>{fields({{"value", 1.}, {"maps", juce::Array<var>{mapping}}})});
+        put(chain, "plugins", juce::Array<var>{saturation});
+        put(chain, "bands",
+            juce::Array<var>{fields({{"slot", 0}, {"hz", 1700.}, {"db", 24.}, {"q", 12.}, {"match", true}})});
+        auto withProbe = chain.clone();
+        put(withProbe, "plugins", juce::Array<var>{saturation, probe});
+        auto entry = fields({{"enabled", true}, {"hunYinQi", true}, {"type", "Electric guitar"}});
+        for (auto key :
+             {"hpf", "lpf", "dc", "hum", "zaoYinMen", "quChuJingYin", "gain", "dengHuaQi", "xiaoFengQi", "duiQi"})
+            put(entry, key, fields({{"enabled", true}}));
+        for (auto key : {"hpf", "lpf"}) {
+            auto op = entry[key];
+            put(op, "slope", 48);
+            put(op, "phase", "Zero");
+            put(op, "hz", String(key) == "hpf" ? 50. : 18000.);
+        }
+        auto eq = entry["dengHuaQi"];
+        for (auto key : {"low", "mid", "high"})
+            put(eq, key, 15.);
+        for (auto key : {"gongZhenYiZhi", "quChiYin", "quPenMai"})
+            put(eq, key, true);
+        put(eq, "gongZhenYiZhiDb", 24.);
+        put(eq, "quChiYinDb", 12.);
+        put(eq, "quPenMaiDb", 24.);
+        put(eq, "voice", true);
+        put(eq, "tone", 150.);
+        put(eq, "fix", 150.);
+        auto leveler = tiaoPingQiSettings("Firm");
+        put(leveler, "enabled", true);
+        put(leveler, "range", 24.);
+        put(leveler, "breaths", 18.);
+        put(leveler, "wordUp", 100.);
+        put(leveler, "wordDown", 100.);
+        put(entry, "tiaoPingQi", leveler);
+        auto gate = entry["zaoYinMen"];
+        put(gate, "range", 90.);
+        put(gate, "hold", 1500.);
+        put(gate, "release", 2000.);
+        put(gate, "lookahead", 50.);
+        put(gate, "threshold", -52.);
+        put(gate, "attack", 100.);
+        put(gate, "hysteresis", 18.);
+        put(gate, "ratio", 100.);
+        put(gate, "detectHP", 3000.);
+        put(gate, "detectLP", 22000.);
+        auto clip = entry["xiaoFengQi"];
+        put(clip, "shave", 10.);
+        put(clip, "peakMatch", true);
+        auto gain = entry["gain"];
+        put(gain, "measure", "LUFS");
+        put(gain, "target", 0.);
+        put(gain, "ceiling", 0.);
+        put(gain, "sameMics", true);
+        auto hum = entry["hum"];
+        put(hum, "hz", 60);
+        juce::Array<var> rows;
+        for (int i = 0; i < count; ++i) {
+            auto name = "Take " + String(i + 1) + ".wav";
+            auto file = session.source.getChildFile(name);
+            int channels = 1 + i % 2;
+            auto waveform = writeWave(file, i, seconds, channels);
+            session.tracks.add(name);
+            auto overrides = entry.clone();
+            put(overrides, "xiaoGuoQiChuanJie", i == 0 ? withProbe : chain);
+            put(state, name, overrides);
+            auto event = fields({{"start", .1}, {"end", .22}, {"strength", 24.}, {"hz", 6800.}});
+            auto pop = event.clone();
+            put(pop, "hz", 73.);
+            analysis[name] = fields({{"rate", rate},
+                                     {"channels", channels},
+                                     {"samples", (juce::int64)rate * seconds},
+                                     {"pcmHash", juce::SHA256(file).toHexString()},
+                                     {"size", file.getSize()},
+                                     {"mtime", file.getLastModificationTime().toMilliseconds()},
+                                     {"activity", 90.},
+                                     {"rms", -20.},
+                                     {"humHz", 60},
+                                     {"humDb", -45.},
+                                     {"resonances", juce::Array<var>{fields({{"hz", 1300.}, {"db", 12.}})}},
+                                     {"sibilants", juce::Array<var>{event}},
+                                     {"plosives", juce::Array<var>{pop}}});
+            overlayProperties(analysis[name], waveform);
+            rows.add(
+                fields({{"original", name},
+                        {"path", name},
+                        {"output", name},
+                        {"channels", channels},
+                        {"rms", -20.},
+                        {"stripped", true},
+                        {"clips", juce::Array<var>{juce::Array<var>{0., double(seconds), .005, .005}}},
+                        {"levelEnvelope", juce::Array<var>{juce::Array<var>{0., -1.}, juce::Array<var>{1., 2.}}}}));
+        }
+        session.references.add("Reference.wav");
+        writeWave(session.source.getChildFile(session.references[0]), 12, seconds, 2);
+        auto manifest = fields({{"rate", rate},
+                                {"lengthSamples", (juce::int64)rate * seconds},
+                                {"outputs", rows},
+                                {"referencePath", session.references[0]}});
+        require(saveJson(session.source.getChildFile("Report/report.json"), manifest),
+                "Cannot create rendered manifest");
+        put(state, "hunYinQi", fields({{"start", 0.}, {"length", double(seconds)}}));
+        review = qianzou::review(session, analysis, {}, state);
+        auto id = addCopy(state, review, review.tracks.front(), true, true);
+        auto copy = state.getProperty(id, {});
+        put(copy, "kuanDu",
+            fields({{"enabled", true},
+                    {"mode", "Chorus"},
+                    {"voices", 3},
+                    {"depth", 8.},
+                    {"delay", 45.},
+                    {"rate", 2.},
+                    {"amount", 100.},
+                    {"low", 1000.},
+                    {"high", 20000.}}));
+        put(copy, "xiaoGuoQiChuanJie", chain);
+        put(state, id, copy);
+        applyPlans(review, session, state);
+        for (size_t i = 0; i < review.tracks.size(); ++i) {
+            auto &track = review.tracks[i];
+            auto enable = [&](String key, var controls) {
+                put(controls, "enabled", true);
+                put(track.plan, key, fields({{"value", controls}, {"proposed", controls.clone()}}));
+            };
+            auto align = fields({{"ms", 100.}, {"phaseHz", 110.}, {"invert", true}, {"offered", true}});
+            if (i % 16 == 3) {
+                put(align, "vocal", true);
+                put(align, "amount", 100.);
+                put(align, "tolerance", 160.);
+                put(align, "map", juce::Array<var>{juce::Array<var>{.12, .16}, juce::Array<var>{.3, .31}});
+            }
+            enable("duiQi", align);
+            enable("kuanDu", copy["kuanDu"].clone());
+            if (count > 1) {
+                auto ref = session.tracks[track.sourceName() == session.tracks[0] ? 1 : 0];
+                juce::Array<var> guides{fields({{"name", ref}, {"spill", .5}})};
+                if (i == 0 && count >= 4) guides.add(fields({{"name", session.tracks[3]}, {"spill", .25}}));
+                enable("quLouYin",
+                       fields({{"amount", 100.}, {"sessionOn", true}, {"offered", true}, {"references", guides}}));
+            }
+            if (i == 0 && count >= 3) {
+                put(track.plan, "joinTrack", session.tracks[2]);
+                put(track.plan, "joinGain", .95);
+            }
+            if (int(track.data["channels"]) == 2) {
+                enable("polarity", object());
+                if (i % 4 == 1) enable("mono", object());
+            }
+            for (auto key : {"dc", "hum", "hpf", "lpf", "zaoYinMen", "quChuJingYin", "tiaoPingQi", "dengHuaQi",
+                             "xiaoFengQi", "gain", "duiQi", "xiaoGuoQiChuanJie"})
+                require(enabled(track.plan[key]), "Inactive stress operation: " + track.name + " / " + key);
+            require(count == 1 || enabled(track.plan["quLouYin"]), "Inactive bleed reduction");
+            require(enabled(track.plan["kuanDu"]), "Inactive width processing");
+        }
+    }
+};
+}
+
+class MixerStress final : private juce::Timer {
+  public:
+    MixerStress(Fixture &f, Style &s, bool rendered) : fixture(f), style(s), rough(rendered) {}
+    void begin() {
+        if (!rough) {
+            owner = std::make_unique<Workbench>(style, fixture.settings);
+            owner->opened.session = fixture.session;
+            owner->opened.result = fixture.review;
+            owner->opened.state = fixture.state.clone();
+            owner->opened.data = fixture.analysis;
+            owner->analysed = true;
+            owner->setSize(1280, 800);
+            owner->rebuild(fixture.session.tracks[0]);
+        }
+        start = lastTick = lastProgress = lastReport = now();
+        auto context = owner
+                           ? owner->editorContext()
+                           : EditorContext{style, fixture.session, fixture.review, fixture.settings, fixture.state};
+        context.rendered = fixture.session.source;
+        panel = std::make_unique<HunYinQiPanel>(std::move(context), rough ? Page::cuHun : Page::hunYinQi);
+        panel->setLookAndFeel(&style);
+        panel->setSize(1280, 800);
+        if (!rough) panel->desk.stretch = {0., panel->desk.duration};
+        openMs = now() - start;
+        observe(openMs, "construct");
+        startTimer(10);
+    }
+    static juce::Button &powerButton(juce::Component &panel, const String &key) {
+        for (auto *child : panel.getChildren())
+            if (child->getName() == key)
+                if (auto *button = dynamic_cast<juce::Button *>(child->getChildComponent(0))) return *button;
+        throw std::runtime_error(("Missing processing control " + key).toStdString());
+    }
+    static juce::Button *buttonNamed(juce::Component &parent, const String &name) {
+        for (auto *child : parent.getChildren()) {
+            if (auto *b = dynamic_cast<juce::Button *>(child); b && b->getButtonText() == name) return b;
+            if (auto *b = buttonNamed(*child, name)) return b;
+        }
+        return nullptr;
+    }
+    static void workbenchActions(Fixture &f, Style &style) {
+        Workbench w(style, f.settings);
+        w.opened.session = f.session;
+        w.opened.result = f.review;
+        w.opened.state = f.state.clone();
+        w.opened.data = f.analysis;
+        w.analysed = true;
+        w.setSize(1280, 800);
+        const auto id = f.session.tracks[0];
+        w.rebuild(id);
+        {
+            auto editor = makeXiaoGuoQiChuanJieEditor(w.editorContext(), Page::xiaoGuoQiChuanJie);
+            auto *bypass = buttonNamed(*editor, "Bypass");
+            require(bypass && bypass->onClick, "Missing FX editor bypass");
+            auto prior = bypass->getToggleState();
+            for (auto on : {!prior, prior})
+                action("editor.bypass", [&] { bypass->onClick(); }, [&] { return bypass->getToggleState() == on; });
+        }
+        auto menu = [&](const String &track, const String &title) {
+            auto choices = w.makeTrackMenu(track);
+            juce::PopupMenu::MenuItemIterator item(choices, false);
+            while (item.next())
+                if (item.getItem().text == title && item.getItem().action) {
+                    item.getItem().action();
+                    return;
+                }
+            throw std::runtime_error(("Missing command " + title).toStdString());
+        };
+        auto absent = [&](const String &track) {
+            for (int i = 0; auto *row = w.table.at(i); ++i)
+                if (row->name == track) return false;
+            return true;
+        };
+        auto expected = w.opened.state.clone();
+        auto entry = expected.getProperty(id, {});
+        auto op = [&](String name, bool on) {
+            auto controls = copyObject(w.opened.state.getProperty(id, {})[juce::Identifier(name)]);
+            put(controls, "enabled", on);
+            action(
+                "workbench." + name, [&] { (on ? w.table.operation : w.inspector.edit)(id, name, controls); },
+                [&] {
+                    return enabled(w.track(id)->plan[juce::Identifier(name)]) == on &&
+                           powerButton(w.inspector, name).getToggleState() == on;
+                });
+            for (auto &t : w.opened.result.tracks)
+                if (t.name == id || (name == "hpf" && t.sourceGroup == w.track(id)->sourceGroup &&
+                                     types()[w.track(id)->classification.type].name != "Kick")) {
+                    auto other = expected.getProperty(t.name, {});
+                    put(other, name, controls);
+                }
+        };
+        for (auto key : {"xiaoGuoQiChuanJie", "hpf", "zaoYinMen", "dengHuaQi"}) {
+            op(key, false);
+            op(key, true);
+        }
+        for (int i = 0; i < 8; ++i)
+            op("xiaoGuoQiChuanJie", (i % 2) == 1);
+        auto *warning = warningOf(*w.track(id), "Hum");
+        require(warning != nullptr, "Missing selectable hum warning");
+        WarningRow row{id, {}, *warning};
+        action(
+            "workbench.warning", [&] { w.toggleWarning(row, false); },
+            [&] { return !warningOf(*w.track(id), "Hum")->checked; });
+        put(entry, "fix_Hum", false);
+        action(
+            "workbench.include", [&] { w.table.change(id, number, false); }, [&] { return !w.track(id)->enabled; });
+        put(entry, "enabled", false);
+        action(
+            "workbench.mixer", [&] { w.table.change(id, hunYinQi, false); },
+            [&] { return !w.track(id)->hunYinQi; });
+        put(entry, "hunYinQi", false);
+        action(
+            "workbench.hide", [&] { menu(id, "Hide track"); }, [&] { return w.track(id)->hidden && absent(id); });
+        put(entry, "hidden", true);
+        auto copy = std::find_if(w.opened.result.tracks.begin(), w.opened.result.tracks.end(),
+                                 [](auto &t) { return t.fxCopy; });
+        require(copy != w.opened.result.tracks.end(), "Missing FX copy");
+        auto copyId = copy->name;
+        for (auto key : StringArray{copyId, id}) {
+            action(
+                key == id ? "workbench.remove_track" : "workbench.remove_copy",
+                [&] { menu(key, key == id ? "Remove track" : "Remove this copy"); },
+                [&] { return w.track(key)->removed && absent(key); });
+            auto other = expected.getProperty(key, {});
+            put(other, "removed", true);
+        }
+        require(!w.planning.valid() && w.replanPending, "Burst queued a full replan inside an action");
+        w.saves.flush();
+        auto comparison = f.settings.home.getChildFile("expected.json");
+        require(saveState(comparison, expected) &&
+                    comparison.hasIdenticalContentTo(stateFile(f.settings, f.session)),
+                "Final saved Workbench decisions differ from the edits");
+        comparison.deleteFile();
+    }
+    static void action(const String &name, const std::function<void()> &perform,
+                       const std::function<bool()> &visible) {
+        auto t = now();
+        perform();
+        auto elapsed = now() - t;
+        bool applied = visible();
+        auto reflected = now() - t;
+        std::cout << "action=" << name << " handler_ms=" << elapsed << " visible_ms=" << reflected << std::endl;
+        require(applied && reflected <= 100., "Slow or stale action: " + name);
+    }
+    std::function<void()> done;
+    void finish() {
+        if (earlyAudio.valid()) earlyAudio.get();
+        if (audio.valid()) audio.get();
+        device.reset();
+        if (error.isNotEmpty()) throw std::runtime_error(error.toStdString());
+        require(first > 0 && full > 0 && worstBlock > 0 && renderSeconds > 0, "Incomplete stress run");
+        preparationTickMs = panel->longestPreparationTickMs;
+        publicationMs = panel->longestPublicationMs;
+        auto at = now();
+        panel.reset();
+        owner.reset();
+        closeMs = now() - at;
+        observe(closeMs, "close");
+    }
+    double first = 0, firstAfter = 0, full = 0, stall = 0, openMs = 0, closeMs = 0, worstBlock = 0, audioMs = 0,
+           renderSeconds = 0, preparationTickMs = 0, publicationMs = 0;
+    const char *stallStage = "open";
+    size_t underruns = 0, earlyUnderruns = 0;
+    double earlyWorst = 0;
+
+  private:
+    Fixture &fixture;
+    Style &style;
+    bool rough, edited = false, matching = false;
+    int edits = 0;
+    unsigned editGeneration = 0;
+    int lastChannels = 0;
+    size_t lastReady = 0;
+    double start = 0, lastTick = 0, lastProgress = 0, lastReport = 0;
+    const char *stage = "open to first timer";
+    String error;
+    std::unique_ptr<Workbench> owner;
+    std::unique_ptr<HunYinQiPanel> panel;
+    std::unique_ptr<OfflineAudioThread> device;
+    std::future<void> audio, earlyAudio, savedState;
+    std::unique_ptr<OfflineAudioThread> earlyDevice;
+
+    void observe(double elapsed, const char *operation) {
+        if (elapsed <= stall) return;
+        stall = elapsed;
+        stallStage = operation;
+        if (elapsed > 250.)
+            std::cerr << (rough ? "cuHun" : "Mixer") << " message stall in " << operation << " after "
+                      << (now() - start) * .001 << " s: " << elapsed << " ms\n";
+    }
+    void preview(int deviceRate = rate, bool requireSound = false) {
+        auto &player = panel->player;
+        player.prepareToPlay(quantum, deviceRate);
+        player.seek(panel->section->stretch.start);
+        player.running = true;
+        juce::AudioBuffer<float> bus(2, quantum);
+        player.audioDeviceIOCallbackWithContext(nullptr, 0, bus.getArrayOfWritePointers(), 2, quantum, {});
+        player.stop();
+        if (requireSound) require(bus.getMagnitude(0, quantum) > 0, "First playable buffer is silent");
+        require(player.position() > panel->section->stretch.start, "Preview did not advance");
+    }
+    void render(const std::shared_ptr<const HunYinQiSection> &section, bool early = false) {
+        auto &player = panel->player;
+        auto frames = early ? std::min<size_t>(2 * rate, section->ready) : section->ready;
+        if (!early) renderSeconds = frames / double(rate);
+        player.prepareToPlay(quantum, rate);
+        player.seek(section->stretch.start);
+        player.running = true;
+        juce::AudioBuffer<float> bus(2, quantum);
+        double energy = 0;
+        auto origin = std::chrono::steady_clock::now();
+        size_t pos = 0, elapsedFrames = 0;
+        double lastAdvance = now();
+        while (pos < frames) {
+            checkSignal();
+            int n = int(std::min<size_t>(quantum, frames - pos));
+            auto at = now();
+            player.audioDeviceIOCallbackWithContext(nullptr, 0, bus.getArrayOfWritePointers(), 2, n, {});
+            auto elapsed = now() - at;
+            auto cost = elapsed * rate / (1000. * n);
+            if (early)
+                earlyWorst = std::max(earlyWorst, cost);
+            else {
+                audioMs += elapsed;
+                worstBlock = std::max(worstBlock, cost);
+            }
+            auto reached = size_t(std::llround((player.position() - section->stretch.start) * rate));
+            require(reached >= pos && reached <= pos + n, "Unexpected playback position");
+            if (reached != pos + n) ++(early ? earlyUnderruns : underruns);
+            if (reached > pos) lastAdvance = now();
+            require(now() - lastAdvance < 5000., "Playback stalled for five seconds");
+            pos = reached;
+            energy += bus.getRMSLevel(0, 0, n);
+            elapsedFrames += n;
+            std::this_thread::sleep_until(origin +
+                                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                              std::chrono::duration<double>(elapsedFrames / double(rate))));
+        }
+        player.stop();
+        require(energy > 0 && std::isfinite(energy), "Silent or nonfinite offline render");
+    }
+    void timerCallback() override {
+        double t = now();
+        observe(t - lastTick, stage);
+        lastTick = t;
+        try {
+            checkSignal();
+            require(panel->preparationError.isEmpty(), panel->preparationError);
+            auto channels = panel->jobs->channelsPrepared.load();
+            size_t ready = panel->section ? panel->section->ready : 0;
+            if (channels != lastChannels || ready != lastReady || panel->player.playing()) lastProgress = t;
+            if (t - lastReport >= 30000.) {
+                std::cout << (rough ? "cuHun" : "Mixer") << " stage=" << stage
+                          << " elapsed_s=" << (t - start) / 1000. << " after_routes=" << channels
+                          << " position_s=" << panel->player.position() << " peak_rss_bytes=" << peakBytes()
+                          << std::endl;
+                lastReport = t;
+            }
+            lastChannels = channels;
+            lastReady = ready;
+            require(t - lastProgress < std::max(300., panel->desk.duration * 3.) * 1000.,
+                    String("No progress during ") + stage);
+            if (edited) {
+                stage = "FX review";
+                if (panel->generation == editGeneration || panel->launched != panel->generation) return;
+                auto controls = value(panel->review.tracks.front().plan["xiaoGuoQiChuanJie"]);
+                require(std::abs(double(controls["macro1"]) - .9) < .001, "FX edit did not reach the mixer review");
+                if (!savedState.valid()) {
+                    auto firstId = fixture.review.tracks.front().name;
+                    bool saved = false;
+                    action(
+                        "mixer.save", [&] { saved = panel->apply(); },
+                        [&] {
+                            return saved && std::abs(double(owner->opened.state.getProperty(
+                                                         firstId, {})["xiaoGuoQiChuanJie"]["macro1"]) -
+                                                     .9) < .001;
+                        });
+                    savedState = std::async(std::launch::async, [this, firstId] {
+                        owner->saves.flush();
+                        auto state = juce::JSON::parse(stateFile(fixture.settings, fixture.session));
+                        auto copy = std::find_if(fixture.review.tracks.begin(), fixture.review.tracks.end(),
+                                                 [](auto &t) { return t.fxCopy; });
+                        require(copy != fixture.review.tracks.end() &&
+                                    bool(state.getProperty(copy->name, {})["removed"]),
+                                "Mixer copy removal was not saved");
+                        if (fixture.session.tracks.size() > 1)
+                            require(bool(state.getProperty(
+                                        fixture.session.tracks[fixture.session.tracks.size() - 1], {})["removed"]),
+                                    "Mixer removal was not saved");
+                        require(std::abs(double(state.getProperty(firstId, {})["xiaoGuoQiChuanJie"]["macro1"]) -
+                                         .9) < .001,
+                                "Mixer FX edit was not saved");
+                    });
+                    return;
+                }
+                if (savedState.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+                savedState.get();
+                stopTimer();
+                done();
+                return;
+            }
+            stage = "preparation";
+            if (!panel->section) return;
+            require(panel->section->xiaoGuoQiChuanJieNotice.isEmpty(), panel->section->xiaoGuoQiChuanJieNotice);
+            if (!first && panel->player.next.load()) {
+                preview(rate, true);
+                first = (now() - start) * .001;
+                std::cout << (rough ? "cuHun" : "Mixer") << " first_audio_s=" << first << std::endl;
+            }
+            if (!rough && !earlyDevice) {
+                auto n = int(panel->desk.channels.size()) - 1;
+                panel->desk.moveFader(n, .1, true);
+                panel->desk.listen(n, true);
+                panel->sync(false);
+                panel->desk.listen(n, true);
+                panel->sync(false);
+                earlyDevice = std::make_unique<OfflineAudioThread>(
+                    [this, section = panel->section] { render(section, true); });
+                earlyAudio = earlyDevice->begin();
+            }
+            if (earlyAudio.valid() && earlyAudio.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                earlyAudio.get();
+                std::cout << "Mixer initial_playback_s=" << std::min(2., panel->desk.duration)
+                          << " early_underruns=" << earlyUnderruns << " early_worst_block_x="
+                          << (earlyWorst ? 1. / earlyWorst : 0.) << std::endl;
+            }
+            if (!firstAfter && (rough || !panel->section->processed.empty())) {
+                auto &sec = *panel->section;
+                int pin = -1;
+                auto frame = size_t(std::clamp((panel->player.position() - sec.stretch.start) * sec.rate, 0.,
+                                               double(sec.ready ? sec.ready - 1 : 0)));
+                auto *block = sec.pages ? sec.pages->acquire(frame / sec.pages->pageFrames, pin, false)
+                                        : sec.blocks.front().get();
+                bool after = block && std::any_of(block->stems.begin(), block->stems.end(),
+                                                  [](auto &s) { return !s.after.empty(); });
+                if (sec.pages) sec.pages->release(pin);
+                if (after) {
+                    firstAfter = (now() - start) * .001;
+                    std::cout << (rough ? "cuHun" : "Mixer") << " first_after_s=" << firstAfter << std::endl;
+                }
+            }
+            if (panel->filling() || panel->published != panel->generation || !first) return;
+            if (!full) {
+                full = (now() - start) * .001;
+                std::cout << (rough ? "cuHun" : "Mixer") << " prepared " << panel->desk.channels.size()
+                          << " routes in " << full << " s" << std::endl;
+            }
+            if (earlyAudio.valid()) return;
+            int count = int(panel->desk.channels.size());
+            require(count >= fixture.session.tracks.size(), "Missing mixer routes");
+            require(panel->section->blocks.front()->stems.size() >= size_t(count), "Missing playback stems");
+            if (edits < std::min(64, count)) {
+                stage = "channel controls";
+                int i = edits * count / std::min(64, count);
+                panel->select(i, {}, false);
+                panel->desk.moveFader(i, .25, true);
+                panel->desk.channels[i].pan = (i % 5 - 2) * .35;
+                panel->desk.listen(i, true);
+                panel->sync(false);
+                panel->desk.listen(i, true);
+                panel->desk.listen(i, false);
+                panel->sync(false);
+                panel->desk.listen(i, false);
+                panel->monitor.after = rough || edits % 2;
+                panel->monitor.yinLiangPiPei = !rough;
+                panel->viewport.setViewPosition(i * panel->stripWidth, 0);
+                panel->monitor.ref = edits == 0;
+                panel->realReference = true;
+                panel->sync(false);
+                preview(edits % 4 == 0 ? 44100 : rate);
+                if (edits % 8 == 0)
+                    require(panel->createComponentSnapshot(panel->getLocalBounds()).isValid(),
+                            "Mixer paint failed");
+                ++edits;
+                return;
+            }
+            if (!audio.valid()) {
+                stage = "reference match";
+                if (!matching) {
+                    std::cout << (rough ? "cuHun" : "Mixer") << " matching reference" << std::endl;
+                    matching = true;
+                    panel->realReference = false;
+                    panel->refMatched = false;
+                    panel->monitor.ref = true;
+                    panel->sync(false);
+                    return;
+                }
+                if (!panel->refMatched) return;
+                preview();
+                for (auto &channel : panel->desk.channels)
+                    channel.mute = channel.solo = false;
+                panel->monitor.ref = false;
+                panel->monitor.after = true;
+                panel->monitor.loop = false;
+                panel->sync(false);
+                std::cout << (rough ? "cuHun" : "Mixer") << " rendering playback" << std::endl;
+                device =
+                    std::make_unique<OfflineAudioThread>([this, section = panel->section] { render(section); });
+                audio = device->begin();
+                stage = "playback";
+                return;
+            }
+            stage = "playback";
+            if (audio.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            if (!rough && !edited) {
+                stage = "FX edit";
+                auto &track = panel->review.tracks.front();
+                auto strip = std::find_if(panel->desk.channels.begin(), panel->desk.channels.end(),
+                                          [&](auto &c) { return c.id == track.name; });
+                require(strip != panel->desk.channels.end(), "Missing FX strip");
+                panel->select(int(strip - panel->desk.channels.begin()), {}, false);
+                for (auto key : {"hpf", "zaoYinMen", "xiaoGuoQiChuanJie"}) {
+                    auto op = juce::Identifier(key);
+                    for (bool on : {false, true}) {
+                        auto controls = value(track.plan[op]).clone();
+                        put(controls, "enabled", on);
+                        if (String(key) == "xiaoGuoQiChuanJie") put(controls, "macro1", .9);
+                        auto found = std::find_if(panel->cards.begin(), panel->cards.end(),
+                                                  [&](auto *c) { return c->getName() == key; });
+                        require(found != panel->cards.end(), "Missing Mixer process card");
+                        auto *card = *found;
+                        action(
+                            "mixer." + String(key), [&] { card->change(key, controls); },
+                            [&] {
+                                return enabled(track.plan[op]) == on &&
+                                       powerButton(*panel, key).getToggleState() == on;
+                            });
+                    }
+                }
+                auto copy = std::find_if(panel->review.tracks.begin(), panel->review.tracks.end(),
+                                         [](auto &t) { return t.fxCopy; });
+                require(copy != panel->review.tracks.end(), "Missing Mixer FX copy");
+                for (auto id : StringArray{copy->name, fixture.session.tracks[fixture.session.tracks.size() - 1]}) {
+                    if (id == track.name) continue;
+                    action(
+                        "mixer.remove", [&] { panel->setRemoved(id, true); },
+                        [&] {
+                            return std::none_of(panel->desk.channels.begin(), panel->desk.channels.end(),
+                                                [&](auto &c) { return c.id == id; });
+                        });
+                }
+                editGeneration = panel->generation;
+                edited = true;
+                return;
+            }
+        } catch (const std::exception &e) {
+            error = e.what();
+        }
+        stopTimer();
+        done();
+    }
+};
+
+int runSession(const File &root, int tracks, int seconds) {
+    Resources resources(root);
+    initialiseConsoleApp();
+    juce::ScopedJuceInitialiser_GUI juce;
+    Style style;
+    style.apply(false);
+    Fixture fixture(root, tracks, seconds);
+    const auto sourceBytes = fileBytes(fixture.session.source, "*.wav");
+    bool ok = true;
+    String error;
+    MixerStress mix(fixture, style, false), rough(fixture, style, true);
+    auto report = [&](MixerStress &test, String path) {
+        test.finish();
+        resources.sampleDisk();
+        std::cout << path << " first_audio_s=" << test.first << " first_after_s=" << test.firstAfter
+                  << " full_after_s=" << test.full
+                  << " track_seconds_per_wall_second=" << tracks * double(seconds) / test.full
+                  << " source_bytes=" << sourceBytes << " peak_cache_temp_bytes=" << resources.peakCache.load()
+                  << " rendered_s=" << test.renderSeconds << " max_message_ms=" << test.stall
+                  << " max_preparation_tick_ms=" << test.preparationTickMs << " max_publication_ms=" << test.publicationMs
+                  << " audio_x=" << test.renderSeconds * 1000 / test.audioMs
+                  << " worst_block_x=" << 1. / test.worstBlock << " open_ms=" << test.openMs
+                  << " close_ms=" << test.closeMs << " max_message_stage=\"" << test.stallStage
+                  << "\" underrun_blocks=" << test.underruns << " early_underruns=" << test.earlyUnderruns
+                  << " early_worst_block_x=" << (test.earlyWorst ? 1. / test.earlyWorst : 0.)
+                  << " peak_rss_bytes=" << peakBytes() << " max_fds=" << resources.maximum.load() << std::endl;
+        ok &= test.first <= 5 && test.firstAfter > 0 && resources.peakCache <= 2 * sourceBytes &&
+              test.renderSeconds >= seconds && test.stall <= 250 && test.worstBlock <= 1. / 1.5 &&
+              !test.underruns && !test.earlyUnderruns && test.earlyWorst <= 1. / 1.5;
+    };
+    auto *messages = juce::MessageManager::getInstance();
+    mix.done = [&] {
+        try {
+            report(mix, "Mixer");
+            rough.begin();
+        } catch (const std::exception &e) {
+            error = e.what();
+            messages->stopDispatchLoop();
+        }
+    };
+    rough.done = [&] {
+        try {
+            report(rough, "cuHun");
+        } catch (const std::exception &e) {
+            error = e.what();
+        }
+        messages->stopDispatchLoop();
+    };
+    auto posted = now();
+    require(juce::MessageManager::callAsync([&] {
+                std::cout << "event_loop_start_ms=" << now() - posted << std::endl;
+                try {
+                    mix.begin();
+                } catch (const std::exception &e) {
+                    error = e.what();
+                    messages->stopDispatchLoop();
+                }
+            }),
+            "Cannot dispatch mixer open");
+    messages->runDispatchLoop();
+    require(error.isEmpty(), error);
+    MixerStress::workbenchActions(fixture, style);
+    auto rss = peakBytes();
+    resources.sampleDisk();
+    std::cout << "session peak_rss_bytes=" << rss << " max_fds=" << resources.maximum.load()
+              << " source_bytes=" << sourceBytes << " peak_cache_temp_bytes=" << resources.peakCache.load() << std::endl;
+    return ok && rss && rss <= 2'000'000'000 && !resources.sampleError && resources.maximum <= 200 &&
+                   resources.peakCache <= 2 * sourceBytes ? 0 : 1;
+}
+int runStress(int tracks, int seconds) {
+    juce::TemporaryFile scratch(File::getSpecialLocation(File::tempDirectory).getChildFile("qianzou-stress"));
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+    auto root = scratch.getFile();
+    require(root.createDirectory().wasOk(), "Cannot create isolated stress directory");
+#if JUCE_WINDOWS
+    require(SetEnvironmentVariableW(L"TEMP", root.getFullPathName().toWideCharPointer()) &&
+                SetEnvironmentVariableW(L"TMP", root.getFullPathName().toWideCharPointer()),
+            "Cannot isolate temporary files");
+#else
+    require(setenv("TMPDIR", root.getFullPathName().toRawUTF8(), 1) == 0, "Cannot isolate temporary files");
+#endif
+    std::cout << "temp_dir=" << root.getFullPathName() << std::endl;
+    int result = 1;
+    std::exception_ptr failure;
+    try {
+        result = runSession(root, tracks, seconds);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    require(scratch.deleteTemporaryFile(), "Cannot remove stress directory " + root.getFullPathName());
+    if (failure) std::rethrow_exception(failure);
+    return result;
+}
+
+}
+int main(int argc, char **argv) {
+    int tracks = 500, seconds = 8;
+    try {
+        for (int i = 1; i < argc; i += 2) {
+            if (i + 1 >= argc) throw std::runtime_error("Expected --tracks N or --seconds S");
+            int n = std::stoi(argv[i + 1]);
+            if (n <= 0) throw std::runtime_error("Expected a positive integer");
+            if (std::string_view(argv[i]) == "--tracks")
+                tracks = n;
+            else if (std::string_view(argv[i]) == "--seconds")
+                seconds = n;
+            else
+                throw std::runtime_error("Unknown option");
+        }
+        return qianzou::ui::runStress(tracks, seconds);
+    } catch (const std::exception &e) {
+        std::cerr << "Stress failed: " << e.what() << std::endl;
+        return 1;
+    }
+}

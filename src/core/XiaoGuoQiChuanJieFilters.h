@@ -76,6 +76,7 @@ struct Bell {
 // A 64-sample Blackman-windowed sinc per base-rate period gives a symmetric 64-frame round-trip delay.
 struct Fir {
     std::vector<double> h, z[2];
+    std::vector<std::vector<double>> phases;
     size_t cursor[2]{};
     void init(int factor) {
         int half = 32 * factor;
@@ -88,25 +89,27 @@ struct Fir {
         }
         for (auto &v : h)
             v /= norm;
-        for (auto &lane : z)
-            lane.assign(h.size(), 0);
+        phases.assign(factor, {});
+        for (size_t j = 0; j < h.size(); ++j) phases[j % factor].push_back(h[j]);
+        for (auto &lane : z) lane.assign(2 * h.size(), 0.);
+        cursor[0] = cursor[1] = 0;
     }
     void store(int c, float x) {
         auto &i = cursor[c];
         auto &ring = z[c];
-        i = i ? i - 1 : ring.size() - 1;
-        ring[i] = x;
+        i = i ? i - 1 : h.size() - 1;
+        ring[i] = ring[i + h.size()] = x;
     }
     float phase(int c, int first, int stride) const {
-        double y = 0;
-        auto &ring = z[c];
-        size_t index = cursor[c];
-        for (size_t j = first; j < h.size(); j += stride) {
-            y += h[j] * ring[index];
-            if (++index == ring.size())
-                index = 0;
-        }
-        return (float)y;
+        const auto &taps = stride == 1 ? h : phases[first];
+        const auto *samples = z[c].data() + cursor[c];
+        double sums[4]{};
+        size_t j = 0;
+        for (; j + 4 <= taps.size(); j += 4)
+            for (int k = 0; k < 4; ++k) sums[k] += taps[j + k] * samples[j + k];
+        double result = sums[0] + sums[1] + sums[2] + sums[3];
+        for (; j < taps.size(); ++j) result += taps[j] * samples[j];
+        return (float)result;
     }
 };
 } // namespace qianzou::filters

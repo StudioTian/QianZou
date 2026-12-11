@@ -201,6 +201,7 @@ Workbench::~Workbench() {
     warningsWindow.reset();
     chooser.reset();
     if (job) job->cancel();
+    if (planning.valid()) planning.wait();
     if (scan.valid()) scan.wait();
     if (opening.valid()) opening.wait();
     job.reset();
@@ -279,7 +280,8 @@ void Workbench::open(const File &source) {
     editor.reset();
     if(aiWindow) delete aiWindow.getComponent();
     aiHistory.clear();
-    ++revision;
+    currentPlan = ++revision;
+    replanPending = false;
     lastOutput = File{};
     Session session{source, !source.isDirectory()};
     for (auto &item : library)
@@ -293,6 +295,7 @@ void Workbench::open(const File &source) {
     analysed = false;
     opened = {};
     opening = std::async(std::launch::async, [this, session = std::move(session), s = settings]() mutable {
+        saves.flush();
         return openCached(std::move(session), s, [this] { return stopping.load(); });
     });
     message = displayMessage("Opening {0}…"_js, {source.getFileName()});

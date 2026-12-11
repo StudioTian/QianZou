@@ -17,7 +17,7 @@ struct EditorContext {
     std::function<bool(const var &, const var &)> commit;
     std::function<void(const RenderOptions &)> render;
     std::function<void(const Track &, const Review &, bool, bool, bool)> listen;
-    std::function<void(const var &)> live;
+    std::function<void(const Review *)> live;
     std::function<bool(const Settings &)> saveHunYinQiSettings;
     File rendered;
 };

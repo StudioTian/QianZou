@@ -1,5 +1,5 @@
 #pragma once
-#include "AudioSnapshot.h"
+#include <atomic>
 #include "core/HunYinQi.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 
@@ -9,7 +9,7 @@ struct MonitorSettings {
     int boost = 0;
     double refGain = 1;
 };
-class HunYinQiPlayer final : private juce::AudioSource {
+class HunYinQiPlayer final : private juce::AudioIODeviceCallback {
   public:
     struct Bar {
         float peak = 0, rms = 0;
@@ -17,6 +17,7 @@ class HunYinQiPlayer final : private juce::AudioSource {
     HunYinQiPlayer();
     ~HunYinQiPlayer() override;
     void update(std::shared_ptr<const HunYinQiSection>, const HunYinQiDesk &, double panLaw, MonitorSettings);
+    void updateMatches(std::shared_ptr<const HunYinQiSection>);
     juce::Result play();
     void stop();
     void seek(double seconds);
@@ -24,11 +25,13 @@ class HunYinQiPlayer final : private juce::AudioSource {
     double position() const { return clock; }
     void tick(double elapsed, int ballistics);
     void resetMeter();
+    void setVisibleStrips(int first, int end, int split);
     HunYinQiMeter::Reading meter;
     std::map<String, std::array<Bar, 2>> bars;
 
   private:
     friend class SnapshotCapture;
+    friend class MixerStress;
     struct Route {
         int index = -1;
         double l = 1, r = 1, fader = 1;
@@ -38,26 +41,36 @@ class HunYinQiPlayer final : private juce::AudioSource {
     struct Readout {
         std::array<std::atomic<float>, 2> pk{}, rms{};
     };
-    struct Scene {
-        std::shared_ptr<const HunYinQiSection> section;
-        MonitorSettings controls;
-        double master = 1;
+    struct Routing {
         std::vector<Route> routes;
+        std::vector<int> routeAtStrip;
         StringArray names;
         std::vector<std::shared_ptr<Readout>> meters;
+    };
+    struct Scene {
+        std::shared_ptr<const HunYinQiSection> section;
+        std::shared_ptr<const Routing> routing;
+        MonitorSettings controls;
+        double master = 1;
     };
     struct Frame {
         Stereo monitor, master;
         double preSquared = 0;
     };
-    Frame sample(const Scene &, double seconds, bool meters);
-    AudioSnapshot<Scene> next;
-    std::shared_ptr<const Scene> active, previous;
-    double blend = 1, cursor = 0, oldCursor = 0;
+    int render(const Scene &, double seconds, Frame *, int count, bool meters);
+    void collectScenes();
+    void publish(std::shared_ptr<const Scene>);
+    std::shared_ptr<const Scene> newest;
+    std::vector<std::shared_ptr<const Scene>> retired;
+    std::atomic<const Scene *> next{nullptr}, pinnedActive{nullptr}, pinnedPrevious{nullptr};
+    const Scene *active = nullptr, *previous = nullptr;
+    std::atomic<unsigned> callbackEpoch{0};
+    std::atomic<int> firstStrip{0}, endStrip{INT_MAX}, rowSplit{INT_MAX};
+    double blend = 1, cursor = 0, cursorOrigin = 0, oldCursor = 0;
+    int64_t emittedFrames = 0;
     std::atomic<double> clock{0}, requested{-1};
     std::atomic<bool> running{false};
     std::unique_ptr<juce::AudioDeviceManager> devices;
-    juce::AudioSourcePlayer output;
     static constexpr int capacity = 32768;
     juce::AbstractFifo fifo{capacity};
     std::array<Frame, capacity> history{};
@@ -65,8 +78,17 @@ class HunYinQiPlayer final : private juce::AudioSource {
     HunYinQiMeter accumulator;
     std::atomic<double> liveRate{48000};
     double meterRate = 48000;
-    void prepareToPlay(int, double rate) override { liveRate = deviceRate = rate; }
-    void releaseResources() override {}
-    void getNextAudioBlock(const juce::AudioSourceChannelInfo &) override;
+    void prepareToPlay(int, double rate) {
+        cursorOrigin = cursor;
+        emittedFrames = 0;
+        liveRate = deviceRate = rate;
+    }
+    void audioDeviceAboutToStart(juce::AudioIODevice *device) override {
+        prepareToPlay(device->getCurrentBufferSizeSamples(), device->getCurrentSampleRate());
+    }
+    void audioDeviceStopped() override { stop(); }
+    void audioDeviceIOCallbackWithContext(const float *const *, int, float *const *, int, int,
+                                          const juce::AudioIODeviceCallbackContext &) override;
+    void getNextAudioBlock(const juce::AudioSourceChannelInfo &);
 };
 } // namespace qianzou::ui

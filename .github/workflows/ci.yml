@@ -21,7 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - uses: ./.github/actions/native-build
+      - name: Build, test and stress the 500-track Mixer
+        uses: ./.github/actions/native-build
         with:
           arch: ${{ matrix.arch }}
           session-only-keys: 'true'

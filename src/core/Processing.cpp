@@ -6,6 +6,9 @@
 #include <numbers>
 #include <numeric>
 #include <stdexcept>
+#if JUCE_MAC
+#include <Accelerate/Accelerate.h>
+#endif
 
 namespace qianzou {
 namespace {
@@ -43,31 +46,58 @@ void minimum(Signal &s, double rate, double hz, int order, bool high) {
             x = f.tick(x);
     }
 }
-void fft(std::vector<Complex> &a, bool inverse) {
-    size_t n = a.size();
-    for (size_t i = 1, j = 0; i < n; ++i) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1)
-            j ^= bit;
-        j ^= bit;
-        if (i < j)
-            std::swap(a[i], a[j]);
+class FourierTransform {
+  public:
+    explicit FourierTransform(size_t size)
+#if JUCE_MAC
+        : order(std::countr_zero(size)), real(size), imag(size), setup(vDSP_create_fftsetupD(order, kFFTRadix2)) {
+        if (!setup) throw std::bad_alloc();
     }
-    for (size_t len = 2; len <= n; len *= 2) {
-        auto delta = std::polar(1., (inverse ? tau : -tau) / len);
-        for (size_t i = 0; i < n; i += len) {
-            Complex w = 1;
-            for (size_t j = 0; j < len / 2; ++j, w *= delta) {
-                auto x = a[i + j], y = w * a[i + j + len / 2];
-                a[i + j] = x + y;
-                a[i + j + len / 2] = x - y;
-            }
+    ~FourierTransform() { vDSP_destroy_fftsetupD(setup); }
+#else
+        : reversed(size), rotations(size - 1) {
+        for (size_t i = 1; i < size; ++i) reversed[i] = (reversed[i / 2] / 2) + (i % 2) * (size / 2);
+        for (size_t half = 1; half < size; half *= 2) {
+            auto step = std::polar(1., -pi / half);
+            Complex w = 1.;
+            for (size_t j = 0; j < half; ++j, w *= step) rotations[half - 1 + j] = w;
         }
     }
-    if (inverse)
-        for (auto &x : a)
-            x /= n;
-}
+#endif
+    FourierTransform(const FourierTransform &) = delete;
+    FourierTransform &operator=(const FourierTransform &) = delete;
+    void perform(std::vector<Complex> &a, bool inverse) {
+        size_t n = a.size();
+#if JUCE_MAC
+        for (size_t i = 0; i < n; ++i) { real[i] = a[i].real(); imag[i] = a[i].imag(); }
+        DSPDoubleSplitComplex data{real.data(), imag.data()};
+        vDSP_fft_zipD(setup, &data, 1, order, inverse ? FFT_INVERSE : FFT_FORWARD);
+        double scale = inverse ? 1. / n : 1.;
+        for (size_t i = 0; i < n; ++i) a[i] = {real[i] * scale, imag[i] * scale};
+#else
+        for (size_t i = 0; i < n; ++i)
+            if (i < reversed[i]) std::swap(a[i], a[reversed[i]]);
+        for (size_t half = 1; half < n; half *= 2)
+            for (size_t i = 0; i < n; i += 2 * half)
+                for (size_t j = 0; j < half; ++j) {
+                    auto w = rotations[half - 1 + j];
+                    auto x = a[i + j], y = (inverse ? std::conj(w) : w) * a[i + j + half];
+                    a[i + j] = x + y;
+                    a[i + j + half] = x - y;
+                }
+        if (inverse) for (auto &x : a) x /= n;
+#endif
+    }
+  private:
+#if JUCE_MAC
+    vDSP_Length order;
+    Signal real, imag;
+    FFTSetupD setup;
+#else
+    std::vector<size_t> reversed;
+    std::vector<Complex> rotations;
+#endif
+};
 // Half-block overlap discards both periodic boundaries; real even response has no group delay.
 void zeroFilter(Audio &a, double rate, double hz, int order, bool high, bool ultra = false) {
     size_t n = std::bit_ceil((size_t)std::clamp(8 * order * rate / std::max(10., hz), 2048., 262144.));
@@ -141,50 +171,65 @@ void scale(Audio &a, double mult) {
         for (auto &x : s)
             x *= mult;
 }
+// Four Hann windows overlap each sample. Power from independent spill guides adds in each bin.
+class BleedSpectrum {
+  public:
+    static constexpr int size = 512, hop = size / 4, bands = size / 2 + 1;
+    BleedSpectrum() {
+        for (int i = 0; i < size; ++i) window[i] = .5 - .5 * std::cos(tau * i / size);
+    }
+    void accumulate(double *noise, const Signal &guide, int64_t start) {
+        analyse(guide, start);
+        for (int i = 0; i < bands; ++i) noise[i] += std::norm(bins[i]);
+    }
+    void remove(Audio &removed, const Audio &target, int64_t start, const double *noise, double strength) {
+        for (size_t c = 0; c < target.size(); ++c) {
+            analyse(target[c], start);
+            for (int i = 0; i < size; ++i)
+                bins[i] *= strength * std::min(.86, noise[std::min(i, size - i)] / (std::norm(bins[i]) + 1.e-18));
+            fft.perform(bins, true);
+            for (int i = 0; i < size; ++i) {
+                auto pos = start + i;
+                if (pos >= 0 && pos < int64_t(removed[c].size())) removed[c][pos] += bins[i].real() * window[i] / 1.5;
+            }
+        }
+    }
+  private:
+    FourierTransform fft{size};
+    std::vector<Complex> bins = std::vector<Complex>(size);
+    std::array<double, size> window{};
+    void analyse(const Signal &signal, int64_t start) {
+        for (int i = 0; i < size; ++i) {
+            auto pos = start + i;
+            bins[i] = pos >= 0 && pos < int64_t(signal.size()) ? window[i] * signal[pos] : 0.;
+        }
+        fft.perform(bins, false);
+    }
+};
+void subtractBleed(Audio &target, const Audio &removed) {
+    for (size_t c = 0; c < target.size(); ++c)
+        for (size_t i = 0; i < target[c].size(); ++i) target[c][i] -= removed[c][i];
+}
 } // namespace
 void applyQuLouYin(Audio &target, const Audio &references, double amount) {
     if (amount <= 0 || target.empty() || target.front().empty()) return;
     bool signal = false;
-    for (const auto& ref : references)
+    for (const auto &ref : references)
         signal |= std::any_of(ref.begin(), ref.end(), [](double x) { return x != 0.; });
     if (!signal) return;
-    // Hann analysis/synthesis, four overlaps. Apply a bounded subtraction to each bin.
-    // Strong target bins keep their attacks even during simultaneous drum hits.
-    constexpr int n = 512, hop = n / 4;
-    Signal window(n);
-    for (int i=0; i<n; ++i) window[i] = .5 - .5 * std::cos(tau*i/n);
-    auto frames = static_cast<int64_t>(target.front().size());
-    Audio removed(target.size(), Signal(frames));
-    std::vector<Complex> bins(n);
-    Signal noise(n);
-    auto transform = [&](const Signal& s, int64_t start) {
-        for (int i=0; i<n; ++i) {
-            auto pos=start+i;
-            bins[i] = pos>=0 && pos<static_cast<int64_t>(s.size()) ? window[i]*s[pos] : 0.;
-        }
-        fft(bins,false);
-    };
-    double strength=std::clamp(amount/100.,0.,1.);
-    for (int64_t start=hop-n; start<frames; start+=hop) {
-        std::fill(noise.begin(),noise.end(),0.);
-        for (const auto& ref : references) {
-            transform(ref,start);
-            for (int i=0;i<n;++i) noise[i]+=std::norm(bins[i]);
-        }
-        for (size_t c=0;c<target.size();++c) {
-            transform(target[c],start);
-            for (int i=0;i<n;++i)
-                bins[i]*=strength*std::min(.86,noise[i]/(std::norm(bins[i])+1.e-18));
-            fft(bins,true);
-            for (int i=0;i<n;++i)
-                if (start+i>=0 && start+i<frames) removed[c][start+i]+=bins[i].real()*window[i]/1.5;
-        }
+    BleedSpectrum spectrum;
+    Audio removed(target.size(), Signal(target.front().size()));
+    double strength = std::clamp(amount / 100., 0., 1.);
+    for (int64_t start = spectrum.hop - spectrum.size; start < int64_t(target.front().size()); start += spectrum.hop) {
+        std::array<double, BleedSpectrum::bands> noise{};
+        for (const auto &ref : references) spectrum.accumulate(noise.data(), ref, start);
+        spectrum.remove(removed, target, start, noise.data(), strength);
     }
-    for (size_t c=0;c<target.size();++c)
-        for (size_t i=0;i<target[c].size();++i) target[c][i]-=removed[c][i];
+    subtractBleed(target, removed);
 }
 void zeroPhaseResponse(Audio &a, const std::vector<double> &response) {
     size_t n=response.size(),pad=n/4,step=n/2;
+    FourierTransform fft(n);
     std::vector<Complex> work(n);
     for (auto &s : a) {
         Signal dest(s.size());
@@ -193,10 +238,10 @@ void zeroPhaseResponse(Audio &a, const std::vector<double> &response) {
             size_t first = pos > pad ? pos - pad : 0, end = std::min(s.size(), pos + n - pad);
             for (size_t j = first; j < end; ++j)
                 work[j + pad - pos] = s[j];
-            fft(work, false);
+            fft.perform(work, false);
             for (size_t j = 0; j < n; ++j)
                 work[j] *= response[j];
-            fft(work, true);
+            fft.perform(work, true);
             for (size_t j = 0; j < std::min(step, s.size() - pos); ++j)
                 dest[pos + j] = work[pad + j].real();
         }
@@ -230,7 +275,7 @@ Audio readAudio(const File &f, double &rate) {
     }
     return a;
 }
-Audio resample(const Audio &in, double from, double to) {
+Audio resampleWindow(const Audio &in, double from, double to, int64_t inputStart, int64_t outputStart, size_t frames) {
     if (from <= 0 || to <= 0)
         throw std::runtime_error("Invalid sample rate");
     if (from == to || in.empty())
@@ -238,29 +283,34 @@ Audio resample(const Audio &in, double from, double to) {
     double ratio = to / from, cut = .94 * std::min(1., ratio);
     // Blackman-Harris window, 128 input-side zero crossings; interpolated phases avoid a phase-quantisation spur.
     int radius = (int)std::ceil(128 / std::min(1., ratio)), taps = 2 * radius, phases = 512;
-    Signal bank((phases + 1) * taps);
-    for (int p = 0; p <= phases; ++p) {
-        double sum = 0;
-        for (int j = 0; j < taps; ++j) {
-            double t = j - radius + 1 - double(p) / phases, angle = pi * t / radius;
-            double window =
-                .35875 + .48829 * std::cos(angle) + .14128 * std::cos(2 * angle) + .01168 * std::cos(3 * angle);
-            double w = window * (std::abs(t) < 1.e-12 ? cut : std::sin(pi * t * cut) / (pi * t));
-            bank[p * taps + j] = w;
-            sum += w;
+    thread_local double lastRatio = 0;
+    thread_local Signal bank;
+    if (lastRatio != ratio) {
+        bank.resize((phases + 1) * taps);
+        for (int p = 0; p <= phases; ++p) {
+            double sum = 0;
+            for (int j = 0; j < taps; ++j) {
+                double t = j - radius + 1 - double(p) / phases, angle = pi * t / radius;
+                double window =
+                    .35875 + .48829 * std::cos(angle) + .14128 * std::cos(2 * angle) + .01168 * std::cos(3 * angle);
+                double w = window * (std::abs(t) < 1.e-12 ? cut : std::sin(pi * t * cut) / (pi * t));
+                bank[p * taps + j] = w;
+                sum += w;
+            }
+            for (int j = 0; j < taps; ++j)
+                bank[p * taps + j] /= sum;
         }
-        for (int j = 0; j < taps; ++j)
-            bank[p * taps + j] /= sum;
+        lastRatio = ratio;
     }
-    Audio out(in.size(), Signal((size_t)std::llround(in.front().size() * ratio)));
+    Audio out(in.size(), Signal(frames));
     for (size_t c = 0; c < in.size(); ++c)
         for (size_t i = 0; i < out[c].size(); ++i) {
-            double pos = i / ratio;
-            auto centre = (int64_t)pos;
+            double pos = (outputStart + int64_t(i)) / ratio;
+            auto centre = (int64_t)std::floor(pos);
             double phase = (pos - centre) * phases;
             int p = std::min(phases - 1, (int)phase);
             double frac = phase - p;
-            int64_t begin = centre - radius + 1;
+            int64_t begin = centre - inputStart - radius + 1;
             int lo = (int)std::max<int64_t>(0, -begin),
                 hi = (int)std::min<int64_t>(taps, (int64_t)in[c].size() - begin);
             double a = 0, b = 0;
@@ -273,6 +323,11 @@ Audio resample(const Audio &in, double from, double to) {
             out[c][i] = std::lerp(a, b, frac);
         }
     return out;
+}
+Audio resample(const Audio &in, double from, double to) {
+    if (from <= 0 || to <= 0) throw std::runtime_error("Invalid sample rate");
+    if (from == to || in.empty()) return in;
+    return resampleWindow(in, from, to, 0, 0, (size_t)std::llround(in.front().size() * to / from));
 }
 void filter(Audio &a, double rate, double hz, int slope, bool high, bool zero) {
     hz = std::clamp(hz, 5., rate * .48);
@@ -471,18 +526,62 @@ static Audio drumCorrected(const Session &s, const Track &t, double rate, const 
     auto audio = corrected(s, t, rate, settings);
     auto bleed = value(t.plan["quLouYin"]);
     if ((bool)bleed["enabled"] && (double)bleed["amount"] > 0 && bleed["references"].isArray()) {
-        Audio references;
-        for (const auto& ref : *bleed["references"].getArray()) {
+        const auto &refs = *bleed["references"].getArray();
+        auto readGuide = [&](const var &ref) {
             Track mic;
-            mic.name=ref["name"].toString();
-            mic.plan=ref["corrections"];
-            auto lanes=corrected(s,mic,rate,settings);
-            if (lanes.empty()) continue;
-            auto& mono=references.emplace_back(lanes.front().size(),0.);
-            for (auto& lane : lanes)
-                for (size_t i=0;i<mono.size();++i) mono[i]+=lane[i]*(double)ref["spill"]/lanes.size();
+            mic.name = ref["name"].toString();
+            mic.plan = ref["corrections"];
+            auto lanes = corrected(s, mic, rate, settings);
+            double scale = (double)ref["spill"] / lanes.size();
+            auto mono = std::move(lanes.front());
+            for (auto &x : mono) x *= scale;
+            for (size_t c = 1; c < lanes.size(); ++c)
+                for (size_t i = 0; i < mono.size(); ++i) mono[i] += lanes[c][i] * scale;
+            return mono;
+        };
+        if (refs.size() <= 1) {
+            Audio guides;
+            if (!refs.isEmpty()) guides.push_back(readGuide(refs.getReference(0)));
+            applyQuLouYin(audio, guides, bleed["amount"]);
+        } else if (!audio.empty() && !audio.front().empty()) {
+            juce::TemporaryFile powers;
+            auto out = powers.getFile().createOutputStream();
+            if (!out) throw std::runtime_error("Cannot create bleed reference cache");
+            BleedSpectrum spectrum;
+            constexpr int group = 128, bands = BleedSpectrum::bands;
+            Signal batch(group * bands);
+            auto length = int64_t(audio.front().size());
+            auto walk = [&](auto process) {
+                for (int64_t start = spectrum.hop - spectrum.size; start < length; start += group * spectrum.hop) {
+                    int n = int(std::min<int64_t>(group, (length - start + spectrum.hop - 1) / spectrum.hop));
+                    process(start, n, int(n * bands * sizeof(double)));
+                }
+            };
+            for (int k = 0; k < refs.size(); ++k) {
+                auto guide = readGuide(refs.getReference(k));
+                juce::FileInputStream in(powers.getFile());
+                if (!in.openedOk() || !out->setPosition(0)) throw std::runtime_error("Cannot read bleed reference cache");
+                walk([&](int64_t start, int n, int bytes) {
+                    if (!k) std::fill_n(batch.begin(), n * bands, 0.);
+                    else if (in.read(batch.data(), bytes) != bytes) throw std::runtime_error("Incomplete bleed reference cache");
+                    for (int i = 0; i < n; ++i)
+                        spectrum.accumulate(batch.data() + i * bands, guide, start + i * spectrum.hop);
+                    if (!out->write(batch.data(), bytes)) throw std::runtime_error("Bleed reference cache is full");
+                });
+                out->flush();
+                if (out->getStatus().failed()) throw std::runtime_error("Bleed reference cache is full");
+            }
+            out.reset();
+            juce::FileInputStream in(powers.getFile());
+            Audio removed(audio.size(), Signal(audio.front().size()));
+            double strength = std::clamp(double(bleed["amount"]) / 100., 0., 1.);
+            walk([&](int64_t start, int n, int bytes) {
+                if (in.read(batch.data(), bytes) != bytes) throw std::runtime_error("Incomplete bleed reference cache");
+                for (int i = 0; i < n; ++i)
+                    spectrum.remove(removed, audio, start + i * spectrum.hop, batch.data() + i * bands, strength);
+            });
+            subtractBleed(audio, removed);
         }
-        applyQuLouYin(audio,references,bleed["amount"]);
     }
     return audio;
 }

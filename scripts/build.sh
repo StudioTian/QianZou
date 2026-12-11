@@ -13,4 +13,4 @@ if [[ "$os" == linux && "${QIANZOU_SESSION_KEYS:-false}" == true ]]; then
 else
     cmake --preset "$preset"
 fi
-cmake --build "build/$preset" --target QianZou qianzou_tests qianzou_snapshot
+cmake --build "build/$preset" --target QianZou qianzou_tests qianzou_snapshot qianzou_stress

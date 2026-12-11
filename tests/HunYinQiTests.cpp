@@ -1,8 +1,10 @@
 #include "core/HunYinQi.h"
 #include "gui/ReviewModel.h"
+#include <future>
 #include <numbers>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 using namespace qianzou;
 namespace {
@@ -34,6 +36,121 @@ int hunYinQiTests(const File &root) {
             throw std::runtime_error(std::string("Mixer: ") + why);
         ++count;
     };
+    {
+        auto block = [](int start, int frames) {
+            auto b = std::make_shared<HunYinQiBlock>();
+            b->frames = frames;
+            b->rate = 48000;
+            b->start = 3. + start / b->rate;
+            auto lane = [&](int id) {
+                std::vector<double> samples(frames);
+                for (int i = 0; i < frames; ++i)
+                    samples[i] = id + (start + i) / 4096.;
+                return samples;
+            };
+            b->stems.push_back({"mono", {lane(1)}, {lane(2), lane(3)}, {}});
+            b->stems.push_back({"stereo", {lane(4), lane(5)}, {lane(6)}, {}});
+            b->reference = {lane(7), lane(8)};
+            return b;
+        };
+        std::promise<void> resume;
+        auto producer = std::this_thread::get_id();
+        auto pages = MixerPages::stream(
+            64, 527, [block, producer, gate = resume.get_future().share()](size_t pos, size_t n) {
+                if (std::this_thread::get_id() != producer) gate.wait();
+                return block(int(pos), int(n));
+            });
+        bool primed = true;
+        for (size_t i = 0; i < 4; ++i) {
+            int slot = -1;
+            if (!pages->acquire(i, slot, false)) primed = false;
+            pages->release(slot);
+        }
+        resume.set_value();
+        test(primed, "playback published before its initial read-ahead window was available");
+        struct Seek {
+            std::promise<void> started, resume;
+            std::promise<size_t> next;
+            std::atomic<bool> record{false};
+        };
+        auto seek = std::make_shared<Seek>();
+        auto started = seek->started.get_future();
+        auto next = seek->next.get_future();
+        auto refreshing = MixerPages::stream(
+            64, 1024, [block, seek, gate = seek->resume.get_future().share()](size_t pos, size_t n) {
+                if (pos == 640) {
+                    seek->started.set_value();
+                    gate.wait();
+                } else if (seek->record.exchange(false)) {
+                    seek->next.set_value(pos);
+                }
+                return block(int(pos), int(n));
+            });
+        int seekSlot = -1;
+        refreshing->acquire(10, seekSlot);
+        refreshing->release(seekSlot);
+        auto loading = started.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        refreshing->acquire(1, seekSlot);
+        refreshing->release(seekSlot);
+        refreshing->refresh();
+        seek->record = true;
+        seek->resume.set_value();
+        test(loading && next.wait_for(std::chrono::seconds(5)) == std::future_status::ready && next.get() == 256,
+             "refresh reread playable audio before loading the next missing page");
+        auto pin = [&](int i, int &slot) {
+            auto until = juce::Time::getMillisecondCounterHiRes() + 3000.;
+            const HunYinQiBlock *b = nullptr;
+            while (!(b = pages->acquire(i, slot)) && juce::Time::getMillisecondCounterHiRes() < until)
+                juce::Thread::sleep(1);
+            test(b != nullptr, "seek with a reader holding an older page");
+            return b;
+        };
+        int held = -1;
+        auto *first = pin(1, held);
+        for (int i : {6, 7, 8, 5, 0, 2, 4, 3, 1}) {
+            int slot = -1;
+            auto *b = pin(i, slot);
+            auto expected = block(i * 64, i == 8 ? 15 : 64);
+            test(b->start == expected->start && b->reference == expected->reference, "packed reference and time");
+            for (size_t j = 0; j < expected->stems.size(); ++j) {
+                auto &stem = b->stems.at(j);
+                auto &e = expected->stems[j];
+                test(stem.id == e.id && stem.before == e.before && stem.after == e.after, "packed stem lanes");
+            }
+            pages->release(slot);
+        }
+        test(first->reference == block(64, 64)->reference, "pinned mixer page survives seeks");
+        pages->release(held);
+        auto single = []<class Pages>(auto reader, auto track, auto ref) {
+            if constexpr (requires { typename Pages::Offline; })
+                return Pages::stream(64, 16000, reader, typename Pages::Offline{track, ref});
+            else
+                return Pages::stream(64, 16000, reader);
+        };
+        auto reads = std::make_shared<std::atomic<int>>(0);
+        int offline = 0;
+        HunYinQiSection section;
+        section.rate = section.ready = 16000;
+        section.pages = single.template operator()<MixerPages>(
+            [block, reads](size_t start, size_t n) {
+                ++*reads;
+                return block(start, n);
+            },
+            [&, block](size_t i, size_t start, size_t n, bool after) {
+                test(i == 0 && after, "offline mix opened a muted stem or the wrong bank");
+                ++offline;
+                return block(start, n)->stems[i].after;
+            },
+            [block](size_t start, size_t n) { return block(start, n)->reference; });
+        section.blocks = {section.pages->firstBlock()};
+        Review review;
+        review.tracks = {channel("mono", "Electric guitar"), channel("stereo", "Electric guitar")};
+        HunYinQiDesk desk(review, {});
+        desk.channels[1].mute = true;
+        auto result = referenceMatch(section, desk, -3);
+        test(std::isfinite(result) && offline == 1 && *reads <= 4,
+             "offline reference match reread every track and bank for each playback page");
+    }
     test(ui::unitLabel(-40.1748, " dB") == "-40.2 dB" && ui::unitLabel(111.3, " Hz") == "111 Hz" &&
              ui::unitLabel(39.7, " ms") == "40 ms",
          "table and card units");

@@ -3,38 +3,69 @@ namespace qianzou::ui {
 HunYinQiPlayer::HunYinQiPlayer() = default;
 HunYinQiPlayer::~HunYinQiPlayer() {
     stop();
-    if (devices) devices->removeAudioCallback(&output);
-    output.setSource(nullptr);
+    if (devices) devices->removeAudioCallback(this);
 }
 void HunYinQiPlayer::update(std::shared_ptr<const HunYinQiSection> section, const HunYinQiDesk &desk, double law,
                        MonitorSettings ctl) {
-    if (!section || section->blocks.empty())
+    if (!section || section->blocks.empty() || !section->blocks.front())
         return;
     auto scene = std::make_shared<Scene>();
     scene->section = std::move(section);
     scene->controls = ctl;
     scene->master = faderGain(desk.master);
-    auto prior = next.load();
+    auto routing = std::make_shared<Routing>();
+    routing->routeAtStrip.resize(desk.channels.size(), -1);
+    std::map<String, int> channels;
+    for (int i = 0; i < int(desk.channels.size()); ++i)
+        channels.emplace(desk.channels[i].id, i);
+    std::map<String, std::shared_ptr<Readout>> readings;
+    if (newest)
+        for (int i = 0; i < newest->routing->names.size(); ++i)
+            readings.emplace(newest->routing->names[i], newest->routing->meters[i]);
+    bool solo = std::any_of(desk.channels.begin(), desk.channels.end(), [](auto &c) { return c.solo; });
     for (auto &s : scene->section->blocks.front()->stems) {
-        auto it = std::find_if(desk.channels.begin(), desk.channels.end(), [&](auto &c) { return c.id == s.id; });
         Route r;
-        int index = (int)(it - desk.channels.begin());
-        scene->names.add(s.id);
-        if (it != desk.channels.end()) {
-            auto [l, rr] = panGains(it->pan, law);
-            r = {index, l, rr, desk.audible(index) ? faderGain(it->db) : 0., desk.primary == index};
-        } else
-            r.fader = 0;
+        r.fader = 0;
+        routing->names.add(s.id);
+        if (auto it = channels.find(s.id); it != channels.end()) {
+            auto index = it->second;
+            routing->routeAtStrip[index] = int(routing->routes.size());
+            auto &channel = desk.channels[index];
+            auto [l, rr] = panGains(channel.pan, law);
+            r = {index, l, rr, !channel.mute && (!solo || channel.solo) ? faderGain(channel.db) : 0.,
+                 desk.primary == index};
+        }
         if (scene->section->matches.count(s.id))
             r.yinLiangPiPei = scene->section->matches.at(s.id);
-        scene->routes.push_back(r);
-        int old = prior ? prior->names.indexOf(s.id) : -1;
-        scene->meters.push_back(old >= 0 ? prior->meters[old] : std::make_shared<Readout>());
+        routing->routes.push_back(r);
+        auto it = readings.find(s.id);
+        routing->meters.push_back(it != readings.end() ? it->second : std::make_shared<Readout>());
     }
+    scene->routing = std::move(routing);
     if (!playing() && (position() < scene->section->stretch.start ||
                        position() >= scene->section->stretch.start + scene->section->stretch.length))
         seek(scene->section->stretch.start);
-    next.store(scene);
+    publish(std::move(scene));
+}
+void HunYinQiPlayer::updateMatches(std::shared_ptr<const HunYinQiSection> section) {
+    if (!newest || newest->controls.after || !newest->controls.yinLiangPiPei) return;
+    auto scene = std::make_shared<Scene>(*newest);
+    scene->section = std::move(section);
+    publish(std::move(scene));
+}
+void HunYinQiPlayer::publish(std::shared_ptr<const Scene> scene) {
+    if (newest) retired.push_back(std::move(newest));
+    newest = std::move(scene);
+    next.store(newest.get());
+    collectScenes();
+}
+void HunYinQiPlayer::collectScenes() {
+    // Sample the callback's persistent roots between two equal even epochs.
+    auto epoch = callbackEpoch.load();
+    if (epoch & 1u) return;
+    auto a = pinnedActive.load(), p = pinnedPrevious.load();
+    if (callbackEpoch.load() == epoch)
+        std::erase_if(retired, [&](auto &scene) { return scene.get() != a && scene.get() != p; });
 }
 juce::Result HunYinQiPlayer::play() {
     if (!next.load())
@@ -44,8 +75,7 @@ juce::Result HunYinQiPlayer::play() {
         auto error = devices->initialiseWithDefaultDevices(0, 2);
         if (error.isNotEmpty())
             return juce::Result::fail(error);
-        output.setSource(this);
-        devices->addAudioCallback(&output);
+        devices->addAudioCallback(this);
     }
     running = true;
     return juce::Result::ok();
@@ -55,69 +85,165 @@ void HunYinQiPlayer::seek(double at) {
     clock = at;
     requested = at;
 }
-HunYinQiPlayer::Frame HunYinQiPlayer::sample(const Scene &scene, double time, bool record) {
-    Frame out;
-    auto &section = *scene.section;
-    double frame = (time - section.stretch.start) * section.rate;
-    if (frame < 0 || frame >= section.ready)
-        return out;
-    size_t offset = (size_t)frame, head = 2 * section.rate, step = 4 * section.rate;
-    size_t bi = offset < head ? 0 : 1 + (offset - head) / step;
-    auto &block = *section.blocks[bi];
-    size_t i = bi ? (offset - head) % step : offset, j = std::min(i + 1, block.frames - 1);
-    double frac = frame - offset;
-    for (size_t k = 0; k < block.stems.size(); ++k) {
-        auto &route = scene.routes[k];
-        auto &s = block.stems[k];
-        auto &a = scene.controls.after ? s.after : s.before;
-        double gain = !scene.controls.after && scene.controls.yinLiangPiPei ? route.yinLiangPiPei : 1.;
-        if (route.selected) {
-            for (auto &ch : a)
-                out.preSquared += std::pow(std::lerp(ch[i], ch[j], frac) * gain, 2) / a.size();
+int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, int count, bool meters) {
+    auto &s = *scene.section;
+    double at = (seconds - s.stretch.start) * s.rate;
+    if (std::abs(at - std::round(at)) < 1.e-6) at = std::round(at);
+    if (!(at >= 0 && at < s.ready) || s.blocks.empty()) return 0;
+    size_t offset = size_t(at), first = 2u * s.rate, step = 4u * s.rate;
+    size_t page = s.pages ? offset / s.pages->pageFrames : offset < first ? 0 : 1 + (offset - first) / step;
+    size_t local = s.pages ? offset % s.pages->pageFrames : page ? (offset - first) % step : offset;
+    int slot = -1;
+    auto *block = s.pages ? s.pages->acquire(page, slot) : page < s.blocks.size() ? s.blocks[page].get() : nullptr;
+    if (!block || local >= block->frames) {
+        if (s.pages) s.pages->release(slot);
+        return 0;
+    }
+    double ratio = s.rate / deviceRate;
+    double start = local + (at - offset);
+    int n = std::clamp(int(std::ceil((double(block->frames) - start) / ratio)), 0, count);
+    std::fill_n(frames, n, Frame{});
+    bool native = ratio == 1. && start == double(local);
+    std::array<size_t, 512> sourceIndex;
+    std::array<double, 512> fraction;
+    const HunYinQiBlock *following = nullptr;
+    int followingSlot = -1;
+    if (!native) {
+        for (int j = 0; j < n; ++j) {
+            double x = start + j * ratio;
+            sourceIndex[j] = std::min(size_t(x), block->frames - 1);
+            fraction[j] = x - sourceIndex[j];
         }
-        auto one = panSample(a, i, route.l, route.r), two = panSample(a, j, route.l, route.r);
-        double g = gain * route.fader;
-        double l = g * std::lerp(one.l, two.l, frac), r = g * std::lerp(one.r, two.r, frac);
-        out.master.l += l;
-        out.master.r += r;
-        if (record) {
-            auto &m = *scene.meters[k];
-            for (int c = 0; c < std::min(2, (int)a.size()); ++c) {
-                float v = (float)(g * std::lerp(a[c][i], a[c][j], frac));
-                m.pk[c].store(std::max(std::abs(v), m.pk[c].load(std::memory_order_relaxed) * .99987f),
-                              std::memory_order_relaxed);
-                auto power = m.rms[c].load(std::memory_order_relaxed);
-                m.rms[c].store(power + .0002f * (v * v - power), std::memory_order_relaxed);
+        if (n && sourceIndex[n - 1] + 1 == block->frames && offset - local + block->frames < s.ready)
+            following = s.pages                      ? s.pages->acquire(page + 1, followingSlot, false)
+                        : page + 1 < s.blocks.size() ? s.blocks[page + 1].get()
+                                                     : nullptr;
+    }
+    auto read = [&](const auto &lane, int j, const std::vector<double> *continuation) {
+        if (native) return lane[local + j];
+        size_t i = sourceIndex[j];
+        double other = i + 1 < lane.size()                      ? lane[i + 1]
+                       : continuation && !continuation->empty() ? continuation->front()
+                                                                : lane[i];
+        return lane[i] + fraction[j] * (other - lane[i]);
+    };
+    std::array<double, 512> leftBus{}, rightBus{}, converted;
+    int firstColumn = firstStrip.load(std::memory_order_relaxed),
+        endColumn = endStrip.load(std::memory_order_relaxed);
+    int split = rowSplit.load(std::memory_order_relaxed);
+    for (size_t k = 0; k < std::min(scene.routing->routes.size(), block->stems.size()); ++k) {
+        auto &r = scene.routing->routes[k];
+        auto &stem = block->stems[k];
+        auto &audio = scene.controls.after && !stem.after.empty() ? stem.after : stem.before;
+        if (audio.empty() || !block->frames) continue;
+        double match = 1.;
+        if (!scene.controls.after && scene.controls.yinLiangPiPei)
+            match = k < s.matchesByRoute.size() ? s.matchesByRoute[k] : r.yinLiangPiPei;
+        double g = match * r.fader;
+        double norm = audio.size() == 1 ? 1. : std::max(r.l, r.r);
+        int column = r.index < split ? r.index : r.index - split;
+        bool meterStrip = meters && column >= firstColumn && column < endColumn;
+        if (!g && !r.selected && !meterStrip) continue;
+        for (size_t c = 0; c < audio.size(); ++c) {
+            auto &lane = audio[c];
+            if (lane.size() < block->frames) continue;
+            double left = (c == 0 ? g * r.l / norm : 0.);
+            double right = (audio.size() == 1 || c == 1 ? g * r.r / norm : 0.);
+            const double *samples = lane.data() + local;
+            if (!native) {
+                const std::vector<double> *continuation = nullptr;
+                if (following && k < following->stems.size()) {
+                    auto &nextAudio = scene.controls.after && !following->stems[k].after.empty()
+                                          ? following->stems[k].after
+                                          : following->stems[k].before;
+                    if (c < nextAudio.size()) continuation = &nextAudio[c];
+                }
+                for (int j = 0; j < n; ++j)
+                    converted[j] = read(lane, j, continuation);
+                samples = converted.data();
+            }
+            if (left != 0.) juce::FloatVectorOperations::addWithMultiply(leftBus.data(), samples, left, n);
+            if (right != 0.) juce::FloatVectorOperations::addWithMultiply(rightBus.data(), samples, right, n);
+            if (r.selected) {
+                const double scale = match * match / audio.size();
+                for (int j = 0; j < n; ++j)
+                    frames[j].preSquared += scale * samples[j] * samples[j];
+            }
+            if (meterStrip && c < 2) {
+                auto &meter = *scene.routing->meters[k];
+                auto peak = meter.pk[c].load(std::memory_order_relaxed);
+                auto power = meter.rms[c].load(std::memory_order_relaxed);
+                for (int j = 0; j < n; ++j) {
+                    auto v = float(samples[j] * g);
+                    peak = std::max(std::abs(v), peak * .99987f);
+                    power += .0002f * (v * v - power);
+                }
+                meter.pk[c].store(peak, std::memory_order_relaxed);
+                meter.rms[c].store(power, std::memory_order_relaxed);
             }
         }
     }
-    out.master.l *= scene.master;
-    out.master.r *= scene.master;
-    out.monitor = out.master;
-    if (scene.controls.ref && !block.reference.empty()) {
-        auto &a = block.reference;
-        double g = scene.master * scene.controls.refGain;
-        out.monitor.l = g * std::lerp(a[0][i], a[0][j], frac);
-        out.monitor.r = g * std::lerp(a.back()[i], a.back()[j], frac);
-    }
-    if (scene.controls.mono)
-        out.monitor.l = out.monitor.r = (out.monitor.l + out.monitor.r) * .5;
     double boost = scene.controls.boost == 6 ? 1.995262 : scene.controls.boost == 10 ? 3.162278 : 1.;
-    out.monitor.l *= boost;
-    out.monitor.r *= boost;
-    return out;
+    for (int j = 0; j < n; ++j) {
+        auto &f = frames[j];
+        f.master = {leftBus[j] * scene.master, rightBus[j] * scene.master};
+        f.monitor = f.master;
+        if (scene.controls.ref && !block->reference.empty() && block->reference.front().size() >= block->frames &&
+            block->reference.back().size() >= block->frames) {
+            double gain = scene.master * scene.controls.refGain;
+            auto *more = following && !following->reference.empty() ? &following->reference : nullptr;
+            f.monitor = {gain * read(block->reference.front(), j, more ? &more->front() : nullptr),
+                         gain * read(block->reference.back(), j, more ? &more->back() : nullptr)};
+        }
+        if (scene.controls.mono) f.monitor.l = f.monitor.r = (f.monitor.l + f.monitor.r) * .5;
+        f.monitor.l *= boost;
+        f.monitor.r *= boost;
+    }
+    if (s.pages) {
+        s.pages->release(followingSlot);
+        s.pages->release(slot);
+    }
+    return n;
+}
+void HunYinQiPlayer::audioDeviceIOCallbackWithContext(const float *const *, int, float *const *outputs,
+                                                      int channels, int samples,
+                                                      const juce::AudioIODeviceCallbackContext &) {
+    if (samples <= 0) return;
+    std::array<float *, 2> stereo{};
+    int used = 0;
+    for (int i = 0; i < channels; ++i) {
+        if (!outputs[i]) continue;
+        if (used < 2)
+            stereo[used++] = outputs[i];
+        else
+            juce::FloatVectorOperations::clear(outputs[i], samples);
+    }
+    if (used) {
+        juce::AudioBuffer<float> buffer(stereo.data(), used, samples);
+        getNextAudioBlock({&buffer, 0, samples});
+    }
 }
 void HunYinQiPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo &info) {
+    if (!info.buffer || info.numSamples <= 0) return;
     info.clearActiveBufferRegion();
+    if (!running) {
+        if (active || previous) {
+            ++callbackEpoch;
+            active = previous = nullptr;
+            pinnedActive = pinnedPrevious = nullptr;
+            ++callbackEpoch;
+        }
+        return;
+    }
+    ++callbackEpoch;
     auto target = next.load();
-    if (!target)
-        return;
     double jump = requested.exchange(-1);
-    if (jump >= 0)
-        cursor = jump;
-    if (!running)
-        return;
-    if (target != active) {
+    auto startAt = [&](double at) {
+        cursor = cursorOrigin = at;
+        emittedFrames = 0;
+    };
+    if (jump >= 0) startAt(jump);
+    if (target && target != active) {
         auto &s = *target->section;
         bool inside = cursor >= s.stretch.start && cursor < s.stretch.start + s.stretch.length;
         if (!active || !inside || (cursor - s.stretch.start) * s.rate < s.ready) {
@@ -125,58 +251,61 @@ void HunYinQiPlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo &info)
             oldCursor = cursor;
             active = target;
             blend = previous ? 0. : 1.;
-            if (!inside)
-                cursor = s.stretch.start;
+            if (!inside) startAt(s.stretch.start);
         }
     }
-    if (!active)
-        return;
-    int left = info.numSamples, offset = 0;
-    while (left > 0 && running) {
-        int n = std::min(left, capacity / 4), first = 0, firstCount = 0, second = 0, secondCount = 0, stored = 0;
-        fifo.prepareToWrite(n, first, firstCount, second, secondCount);
-        int count = firstCount + secondCount;
+    std::array<Frame, 512> mixed, old;
+    for (int pos = 0; active && pos < info.numSamples;) {
         auto &s = *active->section;
-        for (int i = 0; i < n; ++i) {
-            if (cursor >= s.stretch.start + s.stretch.length) {
-                if (active->controls.loop)
-                    cursor = s.stretch.start;
-                else {
-                    running = false;
-                    cursor = s.stretch.start;
-                    break;
-                }
-            }
-            if ((cursor - s.stretch.start) * s.rate >= s.ready)
+        if (cursor >= s.stretch.start + s.stretch.length - 1.e-7 / s.rate) {
+            startAt(s.stretch.start);
+            if (!active->controls.loop) {
+                running = false;
                 break;
-            auto f = sample(*active, cursor, true);
-            if (previous && blend < 1) {
-                auto old = sample(*previous, oldCursor, false);
-                f.monitor = {std::lerp(old.monitor.l, f.monitor.l, blend),
-                             std::lerp(old.monitor.r, f.monitor.r, blend)};
-                blend = std::min(1., blend + 1. / (.01 * deviceRate));
-                oldCursor += 1 / deviceRate;
             }
-            for (int c = 0; c < info.buffer->getNumChannels(); ++c)
-                info.buffer->setSample(c, info.startSample + offset + i,
-                                       (float)(c % 2 ? f.monitor.r : f.monitor.l));
-            if (i < count) {
-                history[i < firstCount ? first + i : second + i - firstCount] = f;
-                ++stored;
-            }
-            cursor += 1 / deviceRate;
         }
-        fifo.finishedWrite(stored);
-        offset += n;
-        left -= n;
+        int n = render(*active, cursor, mixed.data(), std::min<int>(mixed.size(), info.numSamples - pos), true);
+        if (!n) break;
+        if (previous) {
+            int blended = render(*previous, oldCursor, old.data(), n, false);
+            for (int j = 0; j < blended && blend < 1.; ++j) {
+                mixed[j].monitor.l = std::lerp(old[j].monitor.l, mixed[j].monitor.l, blend);
+                mixed[j].monitor.r = std::lerp(old[j].monitor.r, mixed[j].monitor.r, blend);
+                blend = std::min(1., blend + 1. / (.01 * deviceRate));
+            }
+            oldCursor += n / deviceRate;
+            if (!blended || blend >= 1.) previous = nullptr;
+        }
+        for (int c = 0; c < info.buffer->getNumChannels(); ++c) {
+            auto *out = info.buffer->getWritePointer(c, info.startSample + pos);
+            for (int j = 0; j < n; ++j)
+                out[j] = float(c % 2 ? mixed[j].monitor.r : mixed[j].monitor.l);
+        }
+        int j = 0;
+        {
+            auto write = fifo.write(n);
+            write.forEach([&](int i) { history[i] = mixed[j++]; });
+        }
+        emittedFrames += n;
+        cursor = cursorOrigin + emittedFrames / deviceRate;
+        pos += n;
     }
     clock = cursor;
+    pinnedActive.store(active);
+    pinnedPrevious.store(previous);
+    ++callbackEpoch;
+}
+void HunYinQiPlayer::setVisibleStrips(int first, int end, int split) {
+    firstStrip.store(first, std::memory_order_relaxed);
+    endStrip.store(end, std::memory_order_relaxed);
+    rowSplit.store(split, std::memory_order_relaxed);
 }
 void HunYinQiPlayer::resetMeter() {
     accumulator.reset(meterRate = liveRate);
     meter = {};
 }
 void HunYinQiPlayer::tick(double elapsed, int ms) {
+    collectScenes();
     if (meterRate != liveRate)
         resetMeter();
     accumulator.setBallistics(ms);
@@ -191,13 +320,26 @@ void HunYinQiPlayer::tick(double elapsed, int ms) {
     if (count == 0 && !playing())
         accumulator.decay(elapsed);
     meter = accumulator.reading();
-    if (auto scene = next.load())
-        for (int i = 0; i < scene->names.size(); ++i)
-            for (int c = 0; c < 2; ++c) {
-                auto &b = bars[scene->names[i]][c];
-                auto &r = *scene->meters[i];
-                b.peak = playing() ? r.pk[c].load() : b.peak * .85f;
-                b.rms = playing() ? std::sqrt(r.rms[c].load()) : b.rms * .85f;
+    if (const auto &scene = newest) {
+        auto &routes = *scene->routing;
+        int n = int(routes.routeAtStrip.size());
+        int split = std::clamp(rowSplit.load(), 0, n);
+        auto show = [&](int begin, int length) {
+            int first = std::clamp(firstStrip.load(), 0, length);
+            int end = std::clamp(endStrip.load(), first, length);
+            for (int column = first; column < end; ++column) {
+                int i = routes.routeAtStrip[begin + column];
+                if (i < 0) continue;
+                auto &bar = bars[routes.names[i]];
+                auto &r = *routes.meters[i];
+                for (int c = 0; c < 2; ++c) {
+                    bar[c].peak = playing() ? r.pk[c].load() : bar[c].peak * .85f;
+                    bar[c].rms = playing() ? std::sqrt(r.rms[c].load()) : bar[c].rms * .85f;
+                }
             }
+        };
+        show(0, split);
+        show(split, n - split);
+    }
 }
 } // namespace qianzou::ui

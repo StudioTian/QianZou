@@ -11,7 +11,7 @@ struct Levels {
     double rms = silenceDb, integrated = silenceDb, peak = silenceDb, momentary = silenceDb, shortMax = silenceDb,
            range = 0;
 };
-Levels measure(const Audio &, double rate);
+Levels measure(const Audio &, double rate, bool measureTruePeak = true);
 struct Stage {
     const char *key, *label;
     bool bypassed = false;
@@ -54,6 +54,7 @@ inline bool enabled(const var &op) { return (bool)op["value"]["enabled"]; }
 void overlayProperties(var &dest, const var &source);
 Audio readAudio(const File &, double &rate);
 Audio resample(const Audio &, double from, double to);
+Audio resampleWindow(const Audio &, double from, double to, int64_t inputStart, int64_t outputStart, size_t frames);
 // References contain estimated bleed at the target microphone, already on its timeline.
 void applyQuLouYin(Audio &target, const Audio &references, double amount);
 void filter(Audio &, double rate, double hz, int slope, bool highPass, bool zeroPhase);

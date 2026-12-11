@@ -158,15 +158,17 @@ void Workbench::showAi(ai::Task task,bool settingsPage,String selected){
 bool Workbench::save(const String &name, std::initializer_list<std::pair<juce::Identifier, var>> changes,
                      const String &partner) {
     if (!analysed || busy() || !track(name)) return false;
-    return finishEdit(saveDecisions(stateFile(settings, opened.session), opened.state, name, changes, partner));
+    auto before = opened.state;
+    return finishEdit(saveDecisions({}, opened.state, name, changes, partner), before);
 }
-bool Workbench::finishEdit(bool ok) {
-    if (ok)
-        requestPlan();
-    else
-        message = "Could not save session decisions";
-    rebuild(selectedName);
-    return ok;
+bool Workbench::finishEdit(bool ok, const var &before) {
+    if (!ok) return false;
+    reflectReview(opened.result, before, opened.state);
+    saves.submit(stateFile(settings, opened.session), opened.state);
+    table.rebuild(hideInactive, selectedName);
+    if (warningsWindow) warningsWindow->content->update(opened.result);
+    requestPlan();
+    return true;
 }
 void Workbench::changeSwitch(const String &name, Column id, bool on) {
     auto *t = track(name);
@@ -175,12 +177,14 @@ void Workbench::changeSwitch(const String &name, Column id, bool on) {
         save(name, {{"hunYinQi", on}});
         return;
     }
-    finishEdit(saveInclusion(stateFile(settings, opened.session), opened.state, *t, on));
+    auto before = opened.state;
+    finishEdit(saveInclusion({}, opened.state, *t, on), before);
 }
 void Workbench::toggleWarning(const WarningRow &row, bool on) {
     auto *t = track(row.track);
     if (!t || busy() || !row.warning.selectable) return;
-    finishEdit(saveWarning(stateFile(settings, opened.session), opened.state, *t, row.warning, on));
+    auto before = opened.state;
+    finishEdit(saveWarning({}, opened.state, *t, row.warning, on), before);
 }
 void Workbench::trackMenu(const String &name) {
     if(busy())return;
@@ -238,16 +242,17 @@ juce::PopupMenu Workbench::makeTrackMenu(const String& name){
     });
     juce::PopupMenu mix;
     auto picked = table.pickedForMenu(name);
+    const std::set<String> selection(picked.begin(), picked.end());
     for (String action : {"Only these tracks", "Add", "Remove", "The ones the program proposes"})
-        mix.addItem(action, [self, source, picked, action] {
+        mix.addItem(action, [self, source, selection, action] {
             if (!self || self->opened.session.source != source)
                 return;
-            auto next = self->opened.state.clone();
+            auto next = copyObject(self->opened.state);
             for (auto &t : self->opened.result.tracks) {
-                bool selected = picked.contains(t.name);
+                bool selected = selection.contains(t.name);
                 if (!selected && (action == "Add" || action == "Remove"))
                     continue;
-                auto entry = next.getProperty(t.name, {}).clone();
+                auto entry = copyObject(next.getProperty(t.name, {}));
                 if (!entry.isObject())
                     entry = object();
                 if (action == "The ones the program proposes")
@@ -262,8 +267,8 @@ juce::PopupMenu Workbench::makeTrackMenu(const String& name){
     juce::PopupMenu xiaoGuoQiChuanJieList;auto names=xiaoGuoQiChuanJieNames(settings);names.insert(0,"None");names.insert(0,"By track type");
     for(auto choice:names)xiaoGuoQiChuanJieList.addItem(choice,[self,source,picked,choice]{
         if(!self||self->opened.session.source!=source)return;
-        auto next=self->opened.state.clone();resolveChains(next,self->settings);
-        for(auto& id:picked){auto entry=next.getProperty(id,{}).clone();if(!entry.isObject())entry=object();
+        auto next=copyObject(self->opened.state);resolveChains(next,self->settings);
+        for(auto& id:picked){auto entry=copyObject(next.getProperty(id,{}));if(!entry.isObject())entry=object();
             if(choice=="By track type")entry.getDynamicObject()->removeProperty("xiaoGuoQiChuanJie");
             else{auto use=choice=="None"?xiaoGuoQiChuanJieDefaults():object();put(use,"preset",choice);put(entry,"xiaoGuoQiChuanJie",use);}put(next,id,entry);}
         self->commitDraft(self->opened.state,next);

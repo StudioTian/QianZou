@@ -70,6 +70,17 @@ Stretch proposeStretch(const std::vector<double> &e, double duration, BeatGrid g
     return clampStretch(s, duration, grid);
 }
 namespace {
+juce::Array<var> markerRows(const std::vector<Part> &parts) {
+    juce::Array<var> markers;
+    for (auto &p : parts) {
+        auto m = object();
+        put(m, "at", p.at);
+        put(m, "name", p.name);
+        if (p.id.isNotEmpty()) put(m, "id", p.id);
+        markers.add(m);
+    }
+    return markers;
+}
 String doubleKey(String id) {
     auto ws = tokens(id);
     StringArray key;
@@ -91,7 +102,7 @@ bool isDouble(const Track &a, const Track &b) {
             words.contains("copy"));
 }
 } // namespace
-HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bpm(tempo), prior(saved.clone()) {
+HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bpm(tempo), prior(saved) {
     grid = beatGrid(r.music);
     if (tempo > 0)
         grid.bpm = tempo;
@@ -100,6 +111,10 @@ HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bp
     master = saved.getProperty("master", 0.);
     reference = saved["reference"].toString();
     overview.resize(1024);
+    std::map<String, var> savedChannels;
+    if (auto *obj = saved["channels"].getDynamicObject())
+        for (auto &entry : obj->getProperties())
+            savedChannels.emplace(entry.name.toString(), entry.value);
     std::set<String> members;
     std::vector<const Track *> included;
     for (auto &t : r.tracks) {
@@ -112,7 +127,7 @@ HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bp
         if (t.parent.isEmpty() && duration > 0 && (double)t.data["rate"] > 0 && (t.enabled || t.hunYinQi) && !t.removed) {
             auto &hi = t.data["waveMax"], &lo = t.data["waveMin"];
             double length = (double)t.data["samples"] / (double)t.data["rate"];
-            for (size_t i = 0; i < overview.size() && i * duration / overview.size() < length; ++i) {
+            for (size_t i = 0; hi.size() && lo.size() && i < overview.size() && i * duration / overview.size() < length; ++i) {
                 int k = (int)(i * duration / overview.size() / length * hi.size());
                 if (k < hi.size() && k < lo.size()) {
                     double peak = std::max(std::abs((double)lo[k]), std::abs((double)hi[k]));
@@ -134,7 +149,8 @@ HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bp
                 String(" _-").containsChar(c.tape[prefix.length()]))
                 c.tape = c.tape.substring(prefix.length()).trimCharactersAtStart(" _-");
         }
-        auto entry = saved["channels"].getProperty(c.id, {});
+        auto it = savedChannels.find(c.id);
+        auto entry = it == savedChannels.end() ? var{} : it->second;
         c.db = entry.getProperty("db", -35.);
         c.pan = std::clamp((double)entry.getProperty("pan", 0.), -1., 1.);
         c.copy=t.parent.isNotEmpty(); c.panLocked=enabled(t.plan["kuanDu"]); if(c.panLocked)c.pan=0;
@@ -169,7 +185,7 @@ HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bp
         }
     } else if (duration > 0)
         parts.push_back({0, {}});
-    initialMarkers = save()["markers"];
+    initialMarkers = markerRows(parts);
     if (!channels.empty())
         select(0);
 }
@@ -279,7 +295,7 @@ void HunYinQiDesk::listen(int i, bool solo) {
     }
 }
 bool HunYinQiDesk::audible(int i) const {
-    return !channels[i].mute &&
+    return juce::isPositiveAndBelow(i, int(channels.size())) && !channels[i].mute &&
            (channels[i].solo || std::none_of(channels.begin(), channels.end(), [](auto &c) { return c.solo; }));
 }
 Stretch HunYinQiDesk::stretchAt(double at) const {
@@ -316,10 +332,8 @@ void HunYinQiDesk::movePart(int i, double at, bool free) {
         parts[i].at = std::clamp(at, lo, hi);
 }
 var HunYinQiDesk::save() const {
-    auto out = prior.getDynamicObject() ? prior.clone() : object();
-    auto entries = out["channels"].clone();
-    if (!entries.getDynamicObject())
-        entries = object();
+    auto out = copyObject(prior);
+    auto entries = copyObject(out["channels"]);
     for (auto &c : channels) {
         auto e = object();
         put(e, "db", c.db);
@@ -338,15 +352,7 @@ var HunYinQiDesk::save() const {
     put(out, "reference", reference);
     put(out, "start", stretch.start);
     put(out, "length", stretch.length);
-    juce::Array<var> markers;
-    for (auto &p : parts) {
-        auto m = object();
-        put(m, "at", p.at);
-        put(m, "name", p.name);
-        if (p.id.isNotEmpty())
-            put(m, "id", p.id);
-        markers.add(m);
-    }
+    auto markers = markerRows(parts);
     if (markerBasis.isArray() && (prior.hasProperty("markerBasis") || !prior.hasProperty("markers") ||
                                   !(bool)prior.getProperty("markersEdited", true)))
         put(out, "markerBasis", markerBasis);

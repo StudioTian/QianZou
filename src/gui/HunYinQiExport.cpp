@@ -61,7 +61,7 @@ class HunYinQiPanel::Menu final : public juce::Component {
         if (p.summing.valid() || p.writing.valid())
             row("Exporting… · Cancel"_js, [safe] {
                 if (safe)
-                    safe->cancelExport = true;
+                    safe->jobs->cancelExport = true;
             });
         for (String f : {"WAV", "AIFF", "FLAC", "MP3", "OGG", "Opus"}) {
             int rate = s.mixRate ? s.mixRate : mixSampleRate(p.review);
@@ -156,7 +156,7 @@ void HunYinQiPanel::chooseExport(bool all, String f) {
     format = f;
     exportRate = ctx.settings.mixRate ? ctx.settings.mixRate : section->rate;
     exportBits = bitsFor(ctx.settings, draft);
-    cancelExport = false;
+    jobs->cancelExport = false;
     if (exportsFolder() == File{}) {
         auto self = SafePointer<HunYinQiPanel>(this);
         chooser = std::make_unique<juce::FileChooser>(displayText("Choose the parent output folder"));
@@ -180,15 +180,15 @@ void HunYinQiPanel::chooseExport(bool all, String f) {
 void HunYinQiPanel::sumExport() {
     inform("Exporting… · Cancel from the VU menu"_js);
     auto sr = section->rate;
-    summing = std::async(std::launch::async, [this, s = ctx.session, r = review, d = desk, prefs = ctx.settings,
+    summing = background([jobs = jobs, s = ctx.session, r = review, d = desk, prefs = ctx.settings,
                                               loaded = published == generation ? section : nullptr, sr,
                                               all = whole, rate = exportRate] {
-        auto stop = [this] { return stopping.load() || cancelExport.load(); };
+        auto stop = [&jobs] { return jobs->stopping.load() || jobs->cancelExport.load(); };
         Audio mix(2);
         bool same =
             loaded && loaded->stretch.start == d.stretch.start && loaded->stretch.length == d.stretch.length;
-        if (!all && same && loaded->ready == (size_t)std::llround(d.stretch.length * sr))
-            mix = mixSection(*loaded, d, prefs.panLaw);
+        if (!all && same && !loaded->preparingAfter && loaded->ready == (size_t)std::llround(d.stretch.length * sr))
+            mix = mixSection(*loaded, d, prefs.panLaw, true, false, stop);
         else {
             auto length = all ? d.duration : d.stretch.length, start = all ? 0. : d.stretch.start;
             size_t frames = (size_t)std::llround(length * sr);
@@ -209,7 +209,7 @@ void HunYinQiPanel::sumExport() {
                 auto n = std::min(frames - pos, (size_t)(12 * sr));
                 auto part =
                     prepareSection(s, r, audible, prefs, sr, {start + pos / (double)sr, n / (double)sr}, {}, stop);
-                auto a = mixSection(*part, audible, prefs.panLaw);
+                auto a = mixSection(*part, audible, prefs.panLaw, true, false, stop);
                 for (int c = 0; c < 2; ++c)
                     mix[c].insert(mix[c].end(), a[c].begin(), a[c].end());
             }
@@ -235,10 +235,10 @@ void HunYinQiPanel::writeExport(OverDecision choice) {
                                       : ctx.session.source.getFileName()) +
                  (whole ? " - whole song" : " - section " + timeLabel(desk.stretch.start).replace(":", "-"));
     writing =
-        std::async(std::launch::async, [this, a = std::move(pendingAudio), dir, title, f = format, b = exportBits,
+        background([jobs = jobs, a = std::move(pendingAudio), dir, title, f = format, b = exportBits,
                                         rate = exportRate, prefs = ctx.settings, g = exportGain(over, choice)] {
             return exportMix(a, rate, dir, title, f, b, rate, prefs, g,
-                             [this] { return cancelExport.load() || stopping.load(); });
+                             [&jobs] { return jobs->cancelExport.load() || jobs->stopping.load(); });
         });
     pendingAudio.clear();
 }
@@ -256,17 +256,17 @@ void HunYinQiPanel::workTick() {
         }
     }
     if (monitor.ref && !realReference && published == generation && section && !section->blocks.empty() &&
-        !section->blocks[0]->reference.empty() && !refWork.valid() && refDue > 0 && lastTick >= refDue) {
+        (!section->blocks[0]->reference.empty() || section->referenceInfo.isNotEmpty()) && !refWork.valid() && refDue > 0 && lastTick >= refDue) {
         refDue = 0;
-        refWork = std::async(std::launch::async, [version = refRevision, s = section, d = desk,
+        refWork = background([jobs = jobs, version = refRevision, s = section, d = desk,
                                                   law = ctx.settings.panLaw]() mutable {
-            return std::pair{version,referenceMatch(*s,std::move(d),law)};
+            return std::pair{version,referenceMatch(*s, std::move(d), law, [&jobs] { return jobs->stopping.load(); })};
         });
     }
     if (ready(summing))
         try {
             std::tie(pendingAudio, over) = summing.get();
-            if (cancelExport) {
+            if (jobs->cancelExport) {
                 writeExport(OverDecision::cancel);
                 return;
             }

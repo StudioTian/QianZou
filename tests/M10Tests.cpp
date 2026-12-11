@@ -69,6 +69,17 @@ int m10Tests(const File &root) {
     auto joined = prepareAudio(drum.session, pair, fixture::CloseDrums::rate, prefs).audio;
     check(joined.size() == 2 && joined[0] == joined[1],
           "both microphones follow their Bleed reduction plan before stereo join");
+    auto multiple = pair;
+    multiple.plan = right.clone();
+    auto controls = value(multiple.plan["quLouYin"]);
+    auto guide = controls["references"][0].clone();
+    put(guide, "spill", double(guide["spill"]) / std::sqrt(2.));
+    put(controls, "references", juce::Array<var>{guide, guide});
+    auto reduced = prepareAudio(drum.session, multiple, fixture::CloseDrums::rate, prefs).audio;
+    double guideError = 0;
+    for (size_t i = 0; i < joined[0].size(); ++i)
+        guideError = std::max(guideError, std::abs(joined[0][i] - reduced.at(0).at(i)));
+    check(guideError < 1.e-10, "multiple spill guides preserve summed spectral power");
     auto copyState = drum.state.clone();
     auto copyId = addCopy(copyState, r, kick, false, false);
     auto options = copyState["sessionOptions"];

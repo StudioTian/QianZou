@@ -5,6 +5,8 @@
 #include "Editors.h"
 #include "core/Ai.h"
 #include <future>
+#include <thread>
+#include <condition_variable>
 
 namespace qianzou::ui {
 class Workbench final : public juce::Component, private juce::Timer {
@@ -18,6 +20,21 @@ class Workbench final : public juce::Component, private juce::Timer {
 
   private:
     friend class SnapshotCapture;
+    friend class MixerStress;
+    struct StateWriter {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::map<String, var> pending;
+        bool stopping = false, writing = false;
+        std::atomic<bool> error{false};
+        std::thread worker;
+        StateWriter();
+        ~StateWriter();
+        void submit(const File &, var state);
+        void flush();
+    } saves;
+    double planDue = 0;
+    std::atomic<unsigned> currentPlan{0};
     Style &style;
     Settings settings;
     std::vector<Session> library;
@@ -108,7 +125,7 @@ class Workbench final : public juce::Component, private juce::Timer {
     void changeSwitch(const String &, Column, bool);
     void toggleWarning(const WarningRow &, bool);
     bool save(const String &, std::initializer_list<std::pair<juce::Identifier, var>>, const String &partner = {});
-    bool finishEdit(bool saved);
+    bool finishEdit(bool saved, const var &before);
     void showWarnings();
     void updateSummary();
 };

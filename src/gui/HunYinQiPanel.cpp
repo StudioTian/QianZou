@@ -191,6 +191,10 @@ class HunYinQiPanel::Strip final : public juce::Component, public juce::Settable
             typeIcon(g, types()[t->classification.type], icon.toFloat(), colour);
             caption(g, t->copyTag.isEmpty()?c.type:t->copyTag+" · "_js+c.type, head.withTrimmedTop(23), s.ink, 11, true, Justification::centred);
         }
+        if (p.section && p.section->preparingAfter) {
+            auto processed = p.section->processed.contains(c.id);
+            caption(g, processed ? "AFTER" : "BEFORE", head.withHeight(13), processed ? s.accent : s.muted, 9);
+        }
         int px = pan.getX() + juce::roundToInt((c.pan + 1) * .5 * (pan.getWidth() - 1));
         caption(g, c.pan == 0 ? "C" : String(juce::roundToInt(std::abs(c.pan) * 100)) + (c.pan < 0 ? " L" : " R"),
                 pan.withHeight(16), s.muted, 11, false, Justification::centred);
@@ -337,12 +341,9 @@ class HunYinQiPanel::Overview final : public juce::Component {
         }
         if (auto *t = p.track(d.primary);
             t && enabled(t->plan["quChuJingYin"]) && p.section && !p.section->blocks.empty()) {
-            for (auto &stem : p.section->blocks[0]->stems)
-                if (stem.id == t->name) {
-                    g.setColour(s.family(types()[t->classification.type].family));
-                    for (auto &clip : stem.clips)
-                        g.fillRect(x(clip.start), getHeight() - 6, std::max(1, x(clip.end) - x(clip.start)), 3);
-                }
+            g.setColour(s.family(types()[t->classification.type].family));
+            for (auto &clip : p.section->clipsFor(t->name))
+                g.fillRect(x(clip.start), getHeight() - 6, std::max(1, x(clip.end) - x(clip.start)), 3);
         }
         int at = x(p.player.position());
         g.setColour(s.ink);
@@ -351,7 +352,7 @@ class HunYinQiPanel::Overview final : public juce::Component {
     void mouseMove(const juce::MouseEvent &e) override { cursor = time(e.x); }
     void mouseDown(const juce::MouseEvent &e) override {
         cursor = time(e.x);
-        if(p.cuHun){p.player.seek(cursor);mode=0;return;}
+        if(p.cuHun){p.player.seek(cursor);repaint();mode=0;return;}
         part = hit(e.getPosition());
         old = p.desk.stretch;
         mode = 0;
@@ -517,9 +518,15 @@ class HunYinQiPanel::Master final : public juce::Component {
             std::any_of(p.desk.channels.begin(), p.desk.channels.end(), [](auto &c) { return c.solo; }));
         clearM.setEnabled(
             std::any_of(p.desk.channels.begin(), p.desk.channels.end(), [](auto &c) { return c.mute; }));
-        if(p.section)ref.setTooltip(referenceFile(p.ctx.session,p.review,p.desk).getFileName()+"  "+p.section->referenceInfo+"  Match "+dbLabel(powerDb(p.monitor.refGain*p.monitor.refGain))+" dB");
-        ref.setButtonText(referenceFile(p.ctx.session, p.review, p.desk).existsAsFile() ? "REF" : "REF…"_js);
+        refreshReference();
         repaint();
+    }
+    void refreshReference() {
+        auto file = p.section ? p.section->reference : referenceFile(p.ctx.session, p.review, p.desk);
+        if (p.section)
+            ref.setTooltip(file.getFileName() + "  " + p.section->referenceInfo + "  Match " +
+                           dbLabel(powerDb(p.monitor.refGain * p.monitor.refGain)) + " dB");
+        ref.setButtonText(file == File{} ? "REF…"_js : "REF");
     }
     void resized() override {
         auto a = getLocalBounds().reduced(9);
@@ -655,52 +662,67 @@ class HunYinQiPanel::Master final : public juce::Component {
         g.drawLine((float)a.getCentreX(), (float)a.getBottom(), pt.x, pt.y, 2);
     }
 };
+juce::ThreadPool &HunYinQiPanel::workerPool() {
+    struct Pool final : juce::DeletedAtShutdown {
+        juce::ThreadPool threads{4};
+        static Pool *&instance() {
+            static Pool *pool = nullptr;
+            return pool;
+        }
+        ~Pool() override {
+            threads.removeAllJobs(true, -1);
+            instance() = nullptr;
+        }
+    };
+    auto *&pool = Pool::instance();
+    if (!pool) pool = new Pool;
+    return pool->threads;
+}
+
 HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
-    : EditorPanel(std::move(c), kind), desk(ctx.review, ctx.state["hunYinQi"]), review(ctx.review) {
+    : EditorPanel(std::move(c), kind), desk(kind == Page::cuHun ? Review{} : ctx.review, ctx.state["hunYinQi"]), review(ctx.review), reflected(ctx.state) {
     cuHun = kind == Page::cuHun;
     if (cuHun) {
-        manifest = juce::JSON::parse(ctx.rendered.getChildFile("Report/report.json"));
-        if (!manifest.hasProperty("lengthSamples")) {
-            auto rows = manifest["outputs"];
-            juce::AudioFormatManager fm;
-            fm.registerBasicFormats();
-            for (int i = 0; i < rows.size(); ++i) {
-                auto row = rows[i];
-                auto path = row["path"].toString();
-                auto f = ctx.rendered.getChildFile(path);
-                if (!f.isAChildOf(ctx.rendered))
-                    continue;
-                if (row["reference"] && !manifest.hasProperty("referencePath"))
-                    put(manifest, "referencePath", path);
-                if (!manifest.hasProperty("lengthSamples"))
-                    if (std::unique_ptr<juce::AudioFormatReader> reader{fm.createReaderFor(f)})
-                        put(manifest, "lengthSamples", reader->lengthInSamples);
+        renderedDesk = background([dir = ctx.rendered, source = ctx.review, state = ctx.state] {
+            auto manifest = juce::JSON::parse(dir.getChildFile("Report/report.json"));
+            if (!manifest.hasProperty("lengthSamples")) {
+                auto rows = manifest["outputs"];
+                juce::AudioFormatManager fm;
+                fm.registerBasicFormats();
+                for (int i = 0; i < rows.size(); ++i) {
+                    auto row = rows[i];
+                    auto path = row["path"].toString();
+                    auto f = dir.getChildFile(path);
+                    if (!f.isAChildOf(dir)) continue;
+                    if (row["reference"] && !manifest.hasProperty("referencePath"))
+                        put(manifest, "referencePath", path);
+                    if (!manifest.hasProperty("lengthSamples"))
+                        if (std::unique_ptr<juce::AudioFormatReader> reader{fm.createReaderFor(f)})
+                            put(manifest, "lengthSamples", reader->lengthInSamples);
+                }
+                put(manifest, "desk", state["hunYinQi"]);
+                put(manifest, "markers", sessionMarkers(source.music, state["hunYinQi"]));
+                auto options = state["sessionOptions"]["render"];
+                put(manifest, "quChuJingYinBaked",
+                    options["quChuJingYin"].toString().contains("udio") ||
+                        !(bool)options.getProperty("reaper", true));
             }
-            put(manifest, "desk", ctx.state["hunYinQi"]);
-            put(manifest, "markers", sessionMarkers(ctx.review.music, ctx.state["hunYinQi"]));
-            auto options = ctx.state["sessionOptions"]["render"];
-            put(manifest, "quChuJingYinBaked",
-                options["quChuJingYin"].toString().contains("udio") || !(bool)options.getProperty("reaper", true));
-        }
-        ctx.settings.panLaw = manifest.getProperty("panLaw", ctx.settings.panLaw);
-        review = cuHunTracks(manifest, ctx.review);
-        auto saved = juce::JSON::parse(ctx.rendered.getChildFile("Report/mix.json"));
-        auto prior = saved["sessionId"] == manifest["sessionId"] ? saved : ctx.state["cuHun"];
-        auto deskManifest = manifest.clone();
-        if (ctx.state["hunYinQi"].isObject())
-            put(deskManifest, "desk", ctx.state["hunYinQi"]);
-        desk = cuHunDesk(review, deskManifest, prior);
-        if (prior.hasProperty("monitorReference") && prior["renderReference"] == manifest["referencePath"])
-            desk.reference = prior["monitorReference"].toString();
-        ctx.session.trackRoot = ctx.rendered;
-        ctx.session.references.clear();
-        if (auto file = manifest["referencePath"].toString(); file.isNotEmpty())
-            ctx.session.references.add(file);
+            auto review = cuHunTracks(manifest, source);
+            auto saved = juce::JSON::parse(dir.getChildFile("Report/mix.json"));
+            auto prior = saved["sessionId"] == manifest["sessionId"] ? saved : state["cuHun"];
+            auto deskManifest = object();
+            overlayProperties(deskManifest, manifest);
+            if (state["hunYinQi"].isObject()) put(deskManifest, "desk", state["hunYinQi"]);
+            auto desk = cuHunDesk(review, deskManifest, prior);
+            if (prior.hasProperty("monitorReference") && prior["renderReference"] == manifest["referencePath"])
+                desk.reference = prior["monitorReference"].toString();
+            return std::tuple{std::move(manifest), std::move(review), std::move(desk)};
+        });
         monitor.after = true;
         monitor.yinLiangPiPei = false;
         monitor.loop = false;
         addAndMakeVisible(sendDesk);
-        sendDesk.setEnabled(manifest["project"].toString().isNotEmpty() || manifest["writtenProjects"].size()>0);
+        sendDesk.setEnabled(false);
         sendDesk.onClick = [this] {
             sync();
             if (!save())
@@ -757,7 +779,7 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
     };
     play.onClick = [this] { togglePlay(); };
     cancel.onClick = [this] {
-        ++generation;
+        ++jobs->generation;
         if (dismiss)
             dismiss();
     };
@@ -767,10 +789,9 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
     };
     showFile.setVisible(false);
     needsProposal = !cuHun && !ctx.state["hunYinQi"].hasProperty("length");
-    if(!cuHun)overviewWork = std::async(std::launch::async, [this, r = review, s = ctx.session] {
-        return songOverview(s, r, [this] { return stopping.load(); });
+    if(!cuHun)overviewWork = background([jobs = jobs, r = review, s = ctx.session] {
+        return songOverview(s, r, [&jobs] { return jobs->stopping.load(); });
     });
-    addChildComponent(shield);
     addChildComponent(progressDot);
     response = std::make_unique<ResponsePlot>(ctx.style, false);
     response->compact = true;
@@ -808,8 +829,6 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
     progressDot.setJustificationType(Justification::centred);
     progressDot.setTooltip("Calculating the rest of the section…"_js);
     cancel.toFront(false);
-    initial = !desk.started;
-    shield.setVisible(initial && !memoryPaused);
     buildStrips();
     sync(false);
     request();
@@ -817,45 +836,27 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
 }
 HunYinQiPanel::~HunYinQiPanel() {
     stopTimer();
-    stopping = true;
-    ++generation;
-    cancelExport = true;
+    jobs->stopping = true;
+    ++jobs->generation;
+    jobs->cancelExport = true;
     player.stop();
-    if (overviewWork.valid())
-        overviewWork.wait();
-    if (preparation.valid())
-        preparation.wait();
-    if (summing.valid())
-        summing.wait();
-    if (writing.valid())
-        writing.wait();
-    if (refWork.valid())
-        refWork.wait();
     if (liveEdits && ctx.live)
-        ctx.live(var{});
+        ctx.live(nullptr);
     viewport.setViewedComponent(nullptr, false);
 }
 const Track *HunYinQiPanel::track(int i) const {
-    if (!juce::isPositiveAndBelow(i, (int)desk.channels.size()))
-        return nullptr;
-    for (auto &t : review.tracks)
-        if (t.name == desk.channels[i].id)
-            return &t;
-    return nullptr;
+    return juce::isPositiveAndBelow(i, int(stripTracks.size())) ? stripTracks[i] : nullptr;
 }
 void HunYinQiPanel::buildStrips() {
-    bool same = strips.size() == (int)desk.channels.size();
-    for (int i = 0; same && i < strips.size(); ++i)
-        same = strips[i]->getName() == desk.channels[i].id;
-    if (same) {
-        updateCards();
-        return;
-    }
+    std::map<String, const Track *> tracks;
+    for (auto &track : review.tracks)
+        tracks.emplace(track.name, &track);
+    stripTracks.clear();
+    for (auto &channel : desk.channels)
+        stripTracks.push_back(tracks[channel.id]);
     strips.clear();
-    for (int i = 0; i < (int)desk.channels.size(); ++i) {
-        auto *s = strips.add(new Strip(*this, i));
-        rack.addAndMakeVisible(s);
-    }
+    minStripWidth = 87;
+    lastStripX = -1;
     updateCards();
     resized();
 }
@@ -889,7 +890,17 @@ bool HunYinQiPanel::apply() {
         return false;
     return saveJson(ctx.rendered.getChildFile("Report/mix.json"), mix);
 }
+void HunYinQiPanel::updatePriority() {
+    StringArray names;
+    for (auto &c : desk.channels)
+        if (c.solo) names.add(c.id);
+    if (auto *t = track(desk.primary)) names.add(t->name);
+    for (auto &[i, strip] : strips)
+        if (auto *t = track(i)) names.add(t->name);
+    jobs->preferred.store(std::make_shared<StringArray>(std::move(names)));
+}
 void HunYinQiPanel::sync(bool persist) {
+    updatePriority();
     curveSolo.setToggleState(desk.primary >= 0 && desk.channels[desk.primary].solo, juce::dontSendNotification);
     if (persist)
         put(draft, cuHun?"cuHun":"hunYinQi", cuHun?cuHunState(desk):desk.save());
@@ -899,17 +910,19 @@ void HunYinQiPanel::sync(bool persist) {
         if(realReference)listening.refGain=1;
         player.update(section, desk, ctx.settings.panLaw, listening);
     }
-    for (auto *s : strips)
-        s->refresh();
+    for (auto &[index, strip] : strips) strip->refresh();
     master->refresh();
     for (auto [btn, on] : std::initializer_list<std::pair<juce::TextButton *, bool>>{
              {&loop, monitor.loop}, {&before, !monitor.after}, {&after, monitor.after}, {&yinLiangPiPei, monitor.yinLiangPiPei}})
         btn->setToggleState(on, juce::dontSendNotification);
+    scheduleReferenceMatch();
+    repaint();
+}
+void HunYinQiPanel::scheduleReferenceMatch() {
     if (monitor.ref && !realReference) {
         ++refRevision;
         refDue = juce::Time::getMillisecondCounterHiRes() + 180;
     }
-    repaint();
 }
 void HunYinQiPanel::modify(String name, String key, var u) {
     auto group =
@@ -930,29 +943,64 @@ void HunYinQiPanel::modify(String name, String key, var u) {
             entry.getDynamicObject()->removeProperty(key);
         put(draft, tr.name, entry);
     }
-    auto self = SafePointer<HunYinQiPanel>(this);
-    juce::MessageManager::callAsync([self] {
-        if (self)
-            self->refreshReview();
-    });
+    refreshReview();
+}
+void HunYinQiPanel::setRemoved(const String &id, bool removed) {
+    write(id, "removed", removed);
+    for (auto &t : review.tracks)
+        if (t.name == id) t.removed = removed;
+    auto saved = desk.save();
+    auto focus = desk.primary >= 0 ? desk.channels[desk.primary].id : String{};
+    std::map<String, std::pair<bool, bool>> listening;
+    for (auto &c : desk.channels)
+        listening[c.id] = {c.mute, c.solo};
+    HunYinQiDesk revised(review, saved);
+    for (auto &c : revised.channels)
+        if (auto i = listening.find(c.id); i != listening.end()) std::tie(c.mute, c.solo) = i->second;
+    for (int i = 0; i < int(revised.channels.size()); ++i)
+        if (revised.channels[i].id == focus) revised.select(i, false, false, false);
+    revised.overview = std::move(desk.overview);
+    desk = std::move(revised);
+    buildStrips();
+    sync(false);
+    refreshReview();
 }
 void HunYinQiPanel::refreshReview() {
-    auto saved = desk.save();
-    String focus = desk.primary >= 0 ? desk.channels[desk.primary].id : String{};
+    reflectReview(review, reflected, draft);
+    reflected = copyObject(draft);
+    updateCards();
+    for (auto &[index, strip] : strips)
+        strip->refresh();
+    if (ctx.live) {
+        liveEdits = true;
+        ctx.live(&review);
+    }
+    reviewDue = juce::Time::getMillisecondCounterHiRes() + 120;
+}
+void HunYinQiPanel::beginReview() {
+    reviewDue = 0;
     std::map<String, var> data;
     for (auto &t : review.tracks)
         data[t.name] = t.data;
-    review = qianzou::review(ctx.session, data, ctx.settings.aliases, draft);
+    auto build = [s = ctx.session, aliases = ctx.settings.aliases, state = copyObject(draft),
+                  data = std::move(data)] { return qianzou::review(s, data, aliases, state); };
+    pendingReview = background(std::move(build));
+}
+void HunYinQiPanel::installReview(Review rebuilt) {
+    auto saved = desk.save();
+    String focus = desk.primary >= 0 ? desk.channels[desk.primary].id : String{};
+    review = std::move(rebuilt);
     auto stored=draft["hunYinQi"]["channels"];if(auto* values=stored.getDynamicObject()){
         auto entries=saved["channels"];for(auto& p:values->getProperties())if(!entries.hasProperty(p.name))put(entries,p.name,p.value);}
     HunYinQiDesk revised(review, saved);
+    std::map<String, const HunYinQiChannel *> oldChannels;
+    for (auto &channel : desk.channels) oldChannels.emplace(channel.id, &channel);
     for (int i = 0; i < (int)revised.channels.size(); ++i) {
         auto &c = revised.channels[i];
-        for (auto &old : desk.channels)
-            if (c.id == old.id) {
-                c.mute = old.mute;
-                c.solo = old.solo;
-            }
+        if (auto it = oldChannels.find(c.id); it != oldChannels.end()) {
+            c.mute = it->second->mute;
+            c.solo = it->second->solo;
+        }
         if (c.id == focus)
             revised.select(i, false, false, false);
     }
@@ -961,7 +1009,7 @@ void HunYinQiPanel::refreshReview() {
     put(draft, "hunYinQi", desk.save());
     if (ctx.live) {
         liveEdits = true;
-        ctx.live(draft);
+        ctx.live(&review);
     }
     buildStrips();
     sync();
@@ -970,16 +1018,31 @@ void HunYinQiPanel::refreshReview() {
 void HunYinQiPanel::request() {
     if (generation > 0)
         needsProposal = false;
-    ++generation;
-    memoryPaused = false;
+    ++jobs->generation;
+    preparationError.clear();
     inform(cuHun?"Loading rendered tracks…"_js:"Preparing AFTER…"_js);
 }
 bool HunYinQiPanel::filling() const {
-    return section && section->ready < (size_t)std::llround(section->stretch.length * section->rate);
+    return preparationError.isEmpty() && section && (section->preparingAfter || section->ready < (size_t)std::llround(section->stretch.length * section->rate));
+}
+void HunYinQiPanel::Jobs::publish(unsigned version, std::shared_ptr<const HunYinQiSection> next) {
+    std::lock_guard guard(updatesMutex);
+    if (version != generation) return;
+    pendingVersion = version;
+    pendingSection.swap(next);
+}
+bool HunYinQiPanel::Jobs::take(unsigned version, std::shared_ptr<const HunYinQiSection> &current) {
+    std::unique_lock guard(updatesMutex, std::try_to_lock);
+    if (!guard || pendingVersion != version) return false;
+    // Give the previous snapshot back to the producer for disposal outside the lock.
+    current.swap(pendingSection);
+    pendingVersion.reset();
+    return true;
 }
 void HunYinQiPanel::startPrepare() {
     auto version = generation.load();
     launched = version;
+    reportedChannels = jobs->channelsPrepared = 0;
     auto rate = mixSampleRate(review);
     if (desk.channels.empty() || desk.stretch.length <= 0) {
         initial = false;
@@ -989,53 +1052,95 @@ void HunYinQiPanel::startPrepare() {
         cancel.setVisible(false);
         return;
     }
-    preparation = std::async(
-        std::launch::async, [this, version, r = review, d = desk, s = ctx.session, prefs = ctx.settings, rate] {
-            auto publish = [this, version](auto result) {
-                std::lock_guard lock(updatesMutex);
-                if (version == generation)
-                    updates.emplace_back(version, std::move(result));
-            };
-            auto cancel = [this, version] { return stopping || version != generation; };
-            auto notice = [this, version](bool pause) {
-                if (version == generation)
-                    memoryPaused = pause;
-            };
-            if (cuHun)
-                prepareCuHunSection(ctx.rendered, manifest, publish, cancel, notice, d.reference, &prefs);
-            else
-                prepareSection(s, r, d, prefs, rate, d.stretch, publish, cancel, notice);
-        });
+    preparation = background([jobs = jobs, version, r = review, d = desk, s = ctx.session, prefs = ctx.settings,
+                              rate, rough = cuHun, dir = ctx.rendered, manifest = manifest] {
+        auto publish = [&jobs, version](auto result) { jobs->publish(version, std::move(result)); };
+        auto cancel = [&jobs, version] { return jobs->stopping || version != jobs->generation; };
+        if (rough)
+            prepareCuHunSection(dir, manifest, publish, cancel, {}, d.reference, &prefs);
+        else
+            prepareSection(
+                s, r, d, prefs, rate, d.stretch, publish, cancel, {},
+                [&jobs](int count) { jobs->channelsPrepared += count; }, true,
+                [&jobs] {
+                    auto names = jobs->preferred.load();
+                    return names ? *names : StringArray{};
+                });
+    });
 }
 void HunYinQiPanel::timerCallback() {
     double now = juce::Time::getMillisecondCounterHiRes();
+    auto measure = juce::ScopeGuard{[this, now, preparing = initial || filling()] {
+        if (preparing)
+            longestPreparationTickMs = std::max(longestPreparationTickMs, juce::Time::getMillisecondCounterHiRes() - now);
+    }};
     player.tick(lastTick ? (now - lastTick) / 1000. : .04, ctx.settings.vuMs);
     lastTick = now;
+    if (renderedDesk.valid()) {
+        if (renderedDesk.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        try {
+            std::tie(manifest, review, desk) = renderedDesk.get();
+            ctx.settings.panLaw = manifest.getProperty("panLaw", ctx.settings.panLaw);
+            ctx.session.trackRoot = ctx.rendered;
+            ctx.session.references.clear();
+            if (auto file = manifest["referencePath"].toString(); file.isNotEmpty())
+                ctx.session.references.add(file);
+            sendDesk.setEnabled(manifest["project"].toString().isNotEmpty() ||
+                                manifest["writtenProjects"].size() > 0);
+            buildStrips();
+            sync(false);
+        } catch (const std::exception &e) {
+            initial = false;
+            launched = generation;
+            preparationError = String::fromUTF8(e.what());
+            inform(preparationError);
+        }
+    }
     if (overviewWork.valid() && overviewWork.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
             desk.overview = overviewWork.get();
-            if (needsProposal)
-                desk.stretch = proposeStretch(desk.overview, desk.duration, desk.grid);
+            if (needsProposal) {
+                auto stretch = proposeStretch(desk.overview, desk.duration, desk.grid);
+                if (stretch.start != desk.stretch.start || stretch.length != desk.stretch.length) {
+                    desk.stretch = stretch;
+                    request();
+                }
+            }
+            overview->repaint();
         } catch (const std::exception &err) {
             inform(String::fromUTF8(err.what()));
         }
         needsProposal = false;
     }
-    bool newSection = false;
-    {
-        std::lock_guard lock(updatesMutex);
-        while (!updates.empty() && updates.front().first != generation)
-            updates.pop_front();
-        if (!updates.empty()) {
-            published = updates.front().first;
-            section = std::move(updates.front().second);
-            updates.pop_front();
-    if(auto* t=track(desk.primary);t&&enabled(t->plan["kuanDu"])&&section&&section->monoChanges.count(t->name))
-        for(auto* c:cards)if(c->getName()=="kuanDu")c->kuanDuReading(section->monoChanges.at(t->name));
-            newSection = true;
+    if (pendingReview.valid() && pendingReview.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            auto result = pendingReview.get();
+            if (!reviewDue) installReview(std::move(result));
+        } catch (const std::exception &e) {
+            preparationError = String::fromUTF8(e.what());
+            inform(preparationError);
         }
     }
+    if (reviewDue && now >= reviewDue && !pendingReview.valid()) beginReview();
+    auto prepared = jobs->channelsPrepared.load();
+    if (launched == generation && prepared != reportedChannels) {
+        reportedChannels = prepared;
+        inform(TRANS("Preparing the mixer") + "  " + String(prepared) + " / " + String(desk.channels.size()));
+    }
+    auto version = generation.load();
+    bool samePreparation = published == version;
+    bool newSection = jobs->take(version, section);
     if (newSection) {
+        auto start = juce::Time::getMillisecondCounterHiRes();
+        published = version;
+        if (auto *t = track(desk.primary); t && enabled(t->plan["kuanDu"]))
+            if (auto change = section->monoChanges.find(t->name); change != section->monoChanges.end())
+                for (auto *c : cards)
+                    if (c->getName() == "kuanDu") c->kuanDuReading(change->second);
+        if (initial && section->ready) {
+            initial = false;
+            repaint();
+        }
         bool complete = !filling();
         if(cuHun && !section->renderedOverview.empty())desk.overview=section->renderedOverview;
         if (complete) {
@@ -1048,8 +1153,13 @@ void HunYinQiPanel::timerCallback() {
             initial = false;
             inform(section->xiaoGuoQiChuanJieNotice.isNotEmpty()?section->xiaoGuoQiChuanJieNotice:cuHun?"Rendered audio":section->referenceInfo.isNotEmpty()?section->referenceInfo:String("This session"));
         }
-        if (!initial)
+        if (samePreparation && section->preparingAfter) {
+            player.updateMatches(section);
+            master->refreshReference();
+            scheduleReferenceMatch();
+        } else if (!initial)
             sync(false);
+        longestPublicationMs = std::max(longestPublicationMs, juce::Time::getMillisecondCounterHiRes() - start);
     }
     if (preparation.valid() && preparation.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
@@ -1057,13 +1167,13 @@ void HunYinQiPanel::timerCallback() {
         } catch (const std::exception &e) {
             if (launched == generation) {
                 initial = false;
-                inform(String::fromUTF8(e.what()));
+                preparationError = String::fromUTF8(e.what());
+                inform(preparationError);
             }
         }
     }
-    if (!needsProposal && !preparation.valid() && launched != generation)
+    if (!preparation.valid() && launched != generation)
         startPrepare();
-    shield.setVisible(initial && !memoryPaused);
     cancel.setVisible(initial);
     accept.setEnabled(!initial);
     progressDot.setVisible(!initial && filling());
@@ -1071,14 +1181,21 @@ void HunYinQiPanel::timerCallback() {
     progressDot.setAlpha((float)(.65 + .35 * std::sin(lastTick / 190.)));
     play.setEnabled(section && !initial);
     play.setButtonText((player.playing() ? "■  "_js : "▶  "_js) + timeLabel(player.position()));
-    if (memoryPaused)
-        inform("Preparation paused for available memory");
     workTick();
-    repaint();
-    master->repaint();
-    overview->repaint();
-    for (auto *s : strips)
-        s->repaint();
+    if (section && section->pages && section->pages->failed()) {
+        player.stop();
+        preparationError = "Cannot read mixer playback cache";
+        inform(preparationError);
+    }
+    if (lastStripX != viewport.getViewPositionX()) layoutStrips();
+    if (player.playing()) meterDecayUntil = now + 2000;
+    if (now < meterDecayUntil || newSection) {
+        master->repaint();
+        overview->repaint();
+        if (!imageBox.isEmpty()) repaint(imageBox);
+        for (auto &[index, strip] : strips)
+            strip->repaint();
+    }
 }
 void HunYinQiPanel::togglePlay() {
     if (player.playing())
@@ -1133,17 +1250,8 @@ void HunYinQiPanel::layout(Rectangle<int> a) {
     auto masterBox = a.removeFromRight(std::clamp(getWidth() / 6, 186, 296));
     master->setBounds(masterBox);
     viewport.setBounds(a.withTrimmedRight(6));
-    int split = cuHun ? cuHunRowBreak(desk.channels) : strips.size();
-    int count = std::max({1, split, strips.size() - split}), w = std::clamp(viewport.getWidth() / count, 87, 190);
-    for (auto* strip : strips) w = std::max(w, strip->minimumWidth());
-    bool scrolling = w * count > viewport.getWidth();
-    rack.setSize(std::max(viewport.getWidth(), w * count),
-                 std::max(1, viewport.getHeight() - (scrolling ? viewport.getScrollBarThickness() : 0)));
-    for (int i = 0; i < strips.size(); ++i) {
-        bool second = i >= split;
-        int h = rack.getHeight() / (strips.size() > split ? 2 : 1);
-        strips[i]->setBounds((second ? i - split : i) * w, second ? h : 0, w, h);
-    }
+    stripSplit = cuHun ? cuHunRowBreak(desk.channels) : int(desk.channels.size());
+    layoutStrips();
     curve = getWidth() >= 1080 ? lower.removeFromRight(std::clamp(getWidth() / 4, 214, 440)) : Rectangle<int>{};
     imageBox={};
     if(auto* t=track(desk.primary);t && t->fxCopy && t->stereoCopy && !cuHun)imageBox=lower.removeFromRight(lower.getWidth()/2).reduced(3);
@@ -1169,10 +1277,8 @@ void HunYinQiPanel::layout(Rectangle<int> a) {
     for (auto *c : cards)
         if(c->isVisible())c->setBounds(lower.removeFromLeft(c->getName() == "zaoYinMen" ? zaoYinMenWidth : cw).reduced(2));
     }
-    shield.setBounds(getLocalBounds());
     progressDot.setBounds(getWidth() - 19, getHeight() - 43, 18, 26);
-    waitBox = getLocalBounds().withSizeKeepingCentre(350, 112);
-    cancel.setBounds(waitBox.withSizeKeepingCentre(90, 27).translated(0, 28));
+    cancel.setBounds(std::max(0, accept.getX() - 200), accept.getY(), 80, accept.getHeight());
     showFile.setBounds(std::max(0, getWidth() - 510), getHeight() - 45, 126, 27);
     if (menu)
         menu->setBounds(
@@ -1180,6 +1286,42 @@ void HunYinQiPanel::layout(Rectangle<int> a) {
                 .reduced(20)
                 .removeFromRight(std::min(getWidth() - 40, 480))
                 .withSizeKeepingCentre(std::min(getWidth() - 40, 480), std::min(getHeight() - 50, 495)));
+}
+
+void HunYinQiPanel::layoutStrips() {
+    int size = int(desk.channels.size());
+    int columns = std::max({1, stripSplit, size - stripSplit});
+    stripWidth = std::max(minStripWidth, std::clamp(viewport.getWidth() / columns, 87, 190));
+    int x = viewport.getViewPositionX();
+    int first = std::max(0, x / stripWidth - 1);
+    int end = std::min(columns, 2 + (x + viewport.getWidth()) / stripWidth);
+    std::erase_if(strips, [&](auto &entry) {
+        int col = entry.first < stripSplit ? entry.first : entry.first - stripSplit;
+        return col < first || col >= end || entry.first >= size;
+    });
+    for (int col = first; col < end; ++col) {
+        for (int row = 0; row < (stripSplit < size ? 2 : 1); ++row) {
+            if (!row && col >= stripSplit) continue;
+            int i = row * stripSplit + col;
+            if (i >= size || strips.contains(i)) continue;
+            auto strip = std::make_unique<Strip>(*this, i);
+            minStripWidth = std::max(minStripWidth, strip->minimumWidth());
+            rack.addAndMakeVisible(*strip);
+            strips.emplace(i, std::move(strip));
+        }
+    }
+    stripWidth = std::max(stripWidth, minStripWidth);
+    bool scrolling = stripWidth * columns > viewport.getWidth();
+    rack.setSize(std::max(viewport.getWidth(), stripWidth * columns),
+                 std::max(1, viewport.getHeight() - (scrolling ? viewport.getScrollBarThickness() : 0)));
+    int h = rack.getHeight() / (size > stripSplit ? 2 : 1);
+    for (auto &[i, strip] : strips) {
+        bool second = i >= stripSplit;
+        strip->setBounds((second ? i - stripSplit : i) * stripWidth, second ? h : 0, stripWidth, h);
+    }
+    player.setVisibleStrips(first, end, stripSplit);
+    lastStripX = x;
+    updatePriority();
 }
 
 void HunYinQiPanel::paint(Graphics &g) {
@@ -1195,12 +1337,28 @@ void HunYinQiPanel::paintStereo(Graphics& g){
     g.setColour(style.line);g.drawEllipse(scope,1);auto centre=scope.getCentre();g.drawLine(scope.getX(),centre.y,scope.getRight(),centre.y);g.drawLine(centre.x,scope.getY(),centre.x,scope.getBottom());
     auto* t=track(desk.primary);if(!section||!t)return;
     double pos=std::max(section->stretch.start,player.position());const HunYinQiBlock* b=nullptr;
-    for(auto& block:section->blocks)if(pos>=block->start && pos<block->start+block->frames/block->rate){b=block.get();break;}
-    if(!b && !section->blocks.empty())b=section->blocks.front().get();if(!b||!b->frames)return;
+    int slot = -1;
+    if (section->pages && section->ready) {
+        auto offset = std::min(size_t((pos - section->stretch.start) * section->rate), section->ready - 1);
+        b = section->pages->acquire(offset / section->pages->pageFrames, slot, !player.playing());
+    } else {
+        for (auto &block : section->blocks)
+            if (pos >= block->start && pos < block->start + block->frames / block->rate) {
+                b = block.get();
+                break;
+            }
+        if (!b && !section->blocks.empty()) b = section->blocks.front().get();
+    }
+    if (!b || !b->frames) {
+        if (section->pages) section->pages->release(slot);
+        return;
+    }
+    double rate = b->rate;
     size_t from=std::min((size_t)std::max(0.,(pos-b->start)*b->rate),b->frames-1);
     auto slice=[&](const Audio& src){Audio out;for(auto& ch:src){auto start=std::min(from,ch.size());out.emplace_back(ch.begin()+start,ch.begin()+std::min(ch.size(),start+2048));}return out;};
     Audio copy,original;for(auto& stem:b->stems){if(stem.id==t->name)copy=slice(stem.after);if(stem.id==t->parent)original=slice(stem.after);}
-    auto image=stereoImage(copy,enabled(t->plan["kuanDu"])?&original:nullptr,b->rate);
+    if (section->pages) section->pages->release(slot);
+    auto image=stereoImage(copy,enabled(t->plan["kuanDu"])?&original:nullptr,rate);
     caption(g,String(image.correlation,2)+"     Playhead mono "+String(image.monoLoss,1)+" dB",a.removeFromBottom(25),style.muted,12);
     auto chart=a.toFloat().reduced(3);g.drawHorizontalLine((int)chart.getCentreY(),chart.getX(),chart.getRight());
     float step=chart.getWidth()/20;for(int i=0;i<(int)image.bands.size();++i){double y=image.bands[i];g.setColour(y>=0?style.accent:style.amber);float h=(float)(y*chart.getHeight()*.48);g.fillRect(chart.getX()+i*step,chart.getCentreY()-std::max(0.f,h),std::max(1.f,step-2),std::max(1.f,std::abs(h)));}
@@ -1212,26 +1370,7 @@ void HunYinQiPanel::paintOverChildren(Graphics &g) {
     if(section && section->xiaoGuoQiChuanJieNotice.isNotEmpty()){
         auto a=getLocalBounds().reduced(20,6).removeFromTop(28);g.setColour(ctx.style.panel);g.fillRect(a);
         caption(g,section->xiaoGuoQiChuanJieNotice,a,ctx.style.red,14,true,Justification::centred);}
-    if (initial) {
-        g.setColour(ctx.style.bg.withAlpha(.76f));
-        g.fillRect(getLocalBounds().withTrimmedBottom(54));
-        box(g, waitBox, ctx.style);
-        caption(g, "Preparing the mixer", waitBox.withHeight(38), ctx.style.ink, 19, true,
-                Justification::centred);
-        caption(g, memoryPaused ? "Waiting for available memory" : "Preparing AFTER and starting faders",
-                waitBox.withTrimmedTop(34).withHeight(24), ctx.style.muted, 13, false, Justification::centred);
-        auto b = cancel.getBounds();
-        g.setColour(ctx.style.raised);
-        g.fillRoundedRectangle(b.toFloat(), 3);
-        caption(g, "Cancel", b, ctx.style.ink, 13, true, Justification::centred);
-    }
-    if (memoryPaused) {
-        auto a = getLocalBounds().reduced(20).withHeight(24);
-        g.setColour(ctx.style.raised);
-        g.fillRect(a);
-        caption(g, "Memory limit · preparation paused. Shorten the stretch or free memory."_js, a, ctx.style.amber,
-                13, true, Justification::centred);
-    }
+
 }
 void HunYinQiPanel::nameAt(Rectangle<int> bounds, String text, std::function<void(String)> done) {
     rename = std::make_unique<juce::TextEditor>();
@@ -1271,13 +1410,13 @@ void HunYinQiPanel::trackMenu(int i) {
         if(!self)return;auto* t=self->track(i);if(!t)return;auto saved=self->desk.save();put(self->draft,"hunYinQi",saved);
         self->review.mix=saved;addCopy(self->draft,self->review,*t,fx,stereo);self->refreshReview();
     });
-    m.addItem(t->parent.isEmpty()?"Remove track":"Remove this copy",[self,key=t->name]{if(self){self->write(key,"removed",true);self->refreshReview();}});
+    m.addItem(t->parent.isEmpty()?"Remove track":"Remove this copy",[self,key=t->name]{if(self){self->setRemoved(key,true);}});
     juce::PopupMenu restore;
-    for(auto& tr:review.tracks)if(tr.removed)restore.addItem(tr.copyTag.isEmpty()?tr.name:tr.output,[self,key=tr.name]{if(self){self->write(key,"removed",false);self->refreshReview();}});
+    for(auto& tr:review.tracks)if(tr.removed)restore.addItem(tr.copyTag.isEmpty()?tr.name:tr.output,[self,key=tr.name]{if(self){self->setRemoved(key,false);}});
     if(restore.getNumItems())m.addSubMenu("Restore removed track",restore);
     m.addSeparator();
     m.addItem("Rename…"_js, [self, i] {
-        if (self && i < self->strips.size())
+        if (self && self->strips.contains(i))
             self->strips[i]->renameTape();
     });
     m.addSubMenu("Change type", typeMenu(t->classification, [self, id, partner](int type, String version) {
@@ -1290,7 +1429,7 @@ void HunYinQiPanel::trackMenu(int i) {
                          self->refreshReview();
                      }
                  }));
-    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(strips[i]).withMousePosition());
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(strips.at(i).get()).withMousePosition());
 }
 void HunYinQiPanel::quChuJingYinDetails(Page page) {
     auto *t = track(desk.primary);
@@ -1298,19 +1437,25 @@ void HunYinQiPanel::quChuJingYinDetails(Page page) {
         return;
     auto c = ctx;
     c.review = review;
-    c.state = draft.clone();
+    c.state = copyObject(draft);
     c.selected = t->name;
     c.commit = [self = SafePointer<HunYinQiPanel>(this),page](const var &base, const var &edited) {
         if (!self)
             return false;
-        if (juce::JSON::toString(base["dengHuaQiSource"]) != juce::JSON::toString(edited["dengHuaQiSource"]))
+        if (!sameDecision(base["dengHuaQiSource"], edited["dengHuaQiSource"]))
             put(self->draft, "dengHuaQiSource", edited["dengHuaQiSource"].clone());
-        auto tracks = self->review.tracks;
-        for (const auto &t : tracks)
-            for (auto key : {"quChuJingYin", "duiQi", "hpf", "lpf", "dengHuaQi", "xiaoFengQi","tiaoPingQi","xiaoGuoQiChuanJie","kuanDu"}) {
-                auto u = edited.getProperty(t.name, {})[key];
-                if (juce::JSON::toString(u) != juce::JSON::toString(base.getProperty(t.name, {})[key]))
-                    self->modify(t.name, key, u);
+        std::map<String, var> previous;
+        if (auto *root = base.getDynamicObject())
+            for (auto &p : root->getProperties())
+                previous.emplace(p.name.toString(), p.value);
+        if (auto *root = edited.getDynamicObject())
+            for (auto &p : root->getProperties()) {
+                auto name = p.name.toString();
+                auto &prior = previous[name];
+                if (sameDecision(prior, p.value)) continue;
+                for (auto key : {"quChuJingYin", "duiQi", "hpf", "lpf", "dengHuaQi", "xiaoFengQi", "tiaoPingQi",
+                                 "xiaoGuoQiChuanJie", "kuanDu"})
+                    if (!sameDecision(p.value[key], prior[key])) self->modify(name, key, p.value[key]);
             }
         return true;
     };

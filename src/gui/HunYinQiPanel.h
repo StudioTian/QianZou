@@ -2,7 +2,7 @@
 #include "ResponsePlot.h"
 #include "Editors.h"
 #include "HunYinQiPlayer.h"
-#include <deque>
+#include "AudioSnapshot.h"
 
 namespace qianzou::ui {
 class HunYinQiPanel final : public EditorPanel, private juce::Timer {
@@ -10,7 +10,7 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
     explicit HunYinQiPanel(EditorContext,Page = Page::hunYinQi);
     bool apply() override;
     ~HunYinQiPanel() override;
-    bool preparing() const override { return initial || !section; }
+    bool preparing() const override { return initial; }
     bool filling() const;
     void openExportMenu();
     bool keyPressed(const juce::KeyPress &) override;
@@ -25,15 +25,21 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
     class Menu;
     HunYinQiDesk desk;
     bool cuHun=false; var manifest;
+    std::future<std::tuple<var, Review, HunYinQiDesk>> renderedDesk;
     juce::TextButton sendDesk{"Send to DAW projects"};
     MonitorSettings monitor;
     HunYinQiPlayer player;
     Review review;
+    var reflected;
+    std::vector<const Track *> stripTracks;
     std::unique_ptr<Master> master;
     std::unique_ptr<Overview> overview;
     juce::Component rack;
     juce::Viewport viewport;
-    juce::OwnedArray<Strip> strips;
+    std::map<int, std::unique_ptr<Strip>> strips;
+    int stripWidth = 87, minStripWidth = 87, stripSplit = 0, lastStripX = -1;
+    double meterDecayUntil = 0;
+    void layoutStrips();
     juce::TextButton loop{"LOOP"}, before{"BEFORE"}, after{"AFTER"}, yinLiangPiPei{"GAIN MATCH"}, play{"Play"},
         cancel{"Cancel"}, showFile{"Show in Explorer"};
     juce::OwnedArray<ProcessCard> cards;
@@ -45,19 +51,36 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
     std::unique_ptr<ResponsePlot> response;
     juce::TextButton curveSolo{"SOLO"};
     juce::Label progressDot;
-    juce::Component shield;
-    Rectangle<int> curve, controls, waitBox,imageBox;
+    Rectangle<int> curve, controls,imageBox;
     void paintStereo(Graphics&);
     double lastTick = 0, refDue = 0;
+    double longestPreparationTickMs = 0, longestPublicationMs = 0;
     std::shared_ptr<const HunYinQiSection> section;
-    std::mutex updatesMutex;
-    std::deque<std::pair<unsigned, std::shared_ptr<const HunYinQiSection>>> updates;
+    struct Jobs {
+        AudioSnapshot<StringArray> preferred;
+        std::mutex updatesMutex;
+        std::optional<unsigned> pendingVersion;
+        std::shared_ptr<const HunYinQiSection> pendingSection;
+        void publish(unsigned, std::shared_ptr<const HunYinQiSection>);
+        bool take(unsigned, std::shared_ptr<const HunYinQiSection> &);
+        std::atomic<unsigned> generation{0};
+        std::atomic<int> channelsPrepared{0};
+        std::atomic<bool> stopping{false}, cancelExport{false};
+    };
+    std::shared_ptr<Jobs> jobs = std::make_shared<Jobs>();
+    const std::atomic<unsigned> &generation = jobs->generation;
+    static juce::ThreadPool &workerPool();
+    template <typename F> static auto background(F fn) {
+        auto task = std::make_shared<std::packaged_task<std::invoke_result_t<F>()>>(std::move(fn));
+        auto result = task->get_future();
+        workerPool().addJob([task] { (*task)(); });
+        return result;
+    }
     std::future<std::vector<double>> overviewWork;
     bool needsProposal = false;
     std::future<void> preparation;
-    std::atomic<unsigned> generation{0};
     unsigned launched = 0, published = 0;
-    std::atomic<bool> stopping{false}, memoryPaused{false}, cancelExport{false};
+    int reportedChannels = 0;
     bool realReference=false,referenceEdited=false;
     bool initial = true, liveEdits = false, refMatched = false;
     std::future<std::pair<unsigned, double>> refWork;
@@ -65,7 +88,7 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
     std::future<std::pair<Audio, double>> summing;
     std::future<File> writing;
     File output, lastFile;
-    String format;
+    String format, preparationError;
     bool whole = false;
     int exportRate = 48000, exportBits = 32;
     double over = 0;
@@ -74,10 +97,17 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
     void startPrepare();
     void request();
     void sync(bool persist = true);
+    void scheduleReferenceMatch();
     void select(int, const juce::ModifierKeys &, bool pass = true);
     void updateCards();
     void modify(String id, String op, var value);
     void refreshReview();
+    void beginReview();
+    void setRemoved(const String &, bool);
+    void updatePriority();
+    void installReview(Review);
+    std::future<Review> pendingReview;
+    double reviewDue = 0;
     void buildStrips();
     void nameAt(Rectangle<int>, String, std::function<void(String)>);
     void trackMenu(int);
@@ -94,5 +124,6 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
     void workTick();
     void timerCallback() override;
     friend class SnapshotCapture;
+    friend class MixerStress;
 };
 } // namespace qianzou::ui

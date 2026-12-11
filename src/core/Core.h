@@ -24,6 +24,12 @@ inline var object() { return new juce::DynamicObject(); }
 inline void put(var &v, const juce::Identifier &key, var value) {
     v.getDynamicObject()->setProperty(key, std::move(value));
 }
+inline var copyObject(const var &source) {
+    auto copy = object();
+    if (auto *src = source.getDynamicObject())
+        copy.getDynamicObject()->getProperties() = src->getProperties();
+    return copy;
+}
 String fileId(const File &);
 bool saveJson(const File &, const var &);
 

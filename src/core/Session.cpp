@@ -60,15 +60,14 @@ bool saveWorkflow(const Settings &s, const var &base, const var &edit) {
 }
 bool saveDecisions(const File &file, var &state, const String &track,
                    std::initializer_list<std::pair<juce::Identifier, var>> changes, const String &partner) {
-    auto next = state.isObject() ? state.clone() : object();
+    auto next = copyObject(state);
     for (auto &name : {track, partner}) {
         if (name.isEmpty()) continue;
-        auto entry = next.getProperty(juce::Identifier(name), {});
-        if (!entry.isObject()) entry = object();
+        auto entry = copyObject(next.getProperty(juce::Identifier(name), {}));
         for (const auto &[key, value] : changes) put(entry, key, value);
         put(next, name, entry);
     }
-    if (!saveState(file, next)) return false;
+    if (file != File{} && !saveState(file, next)) return false;
     state = std::move(next);
     return true;
 }

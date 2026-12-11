@@ -122,6 +122,73 @@ inline const Warning *warningOf(const Track &t, const String &name) {
         if (w.name == name) return &w;
     return nullptr;
 }
+inline bool sameDecision(const var &a, const var &b) {
+    if (a.getDynamicObject() && a.getDynamicObject() == b.getDynamicObject()) return true;
+    if (a.getArray() && a.getArray() == b.getArray()) return true;
+    if (!a.hasSameTypeAs(b)) return false;
+    if (auto *left = a.getDynamicObject()) {
+        auto *right = b.getDynamicObject();
+        if (!right || left->getProperties().size() != right->getProperties().size()) return false;
+        auto l = left->getProperties().asSpan(), r = right->getProperties().asSpan();
+        if (std::equal(l.begin(), l.end(), r.begin(), [](auto &x, auto &y) { return x.name == y.name; })) {
+            for (size_t i = 0; i < l.size(); ++i)
+                if (!sameDecision(l[i].value, r[i].value)) return false;
+        } else {
+            std::map<String, const var *> names;
+            for (auto &p : r)
+                names.emplace(p.name.toString(), &p.value);
+            for (auto &p : l) {
+                auto item = names.find(p.name.toString());
+                if (item == names.end() || !sameDecision(p.value, *item->second)) return false;
+            }
+        }
+        return true;
+    }
+    if (auto *array = a.getArray()) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < array->size(); ++i)
+            if (!sameDecision(a[i], b[i])) return false;
+        return true;
+    }
+    return a == b;
+}
+inline void reflectDecisions(Track &t, const var &before, const var &entry) {
+    t.enabled = entry.getProperty("enabled", t.enabled);
+    t.hunYinQi = entry.getProperty("hunYinQi", t.hunYinQi);
+    t.removed = entry.getProperty("removed", t.removed);
+    t.hidden = entry.getProperty("hidden", t.hidden);
+    for (auto &w : t.warnings)
+        w.checked = w.name == "Bleed reduction" ? entry["quLouYin"].getProperty("enabled", w.checked)
+                                                : entry.getProperty("fix_" + w.name, w.checked);
+    auto plan = t.plan;
+    if (auto *ops = t.plan.getDynamicObject())
+        for (auto &p : ops->getProperties()) {
+            if (!p.value.hasProperty("proposed") || before[p.name] == entry[p.name]) continue;
+            if (plan.getDynamicObject() == ops) plan = copyObject(t.plan);
+            auto op = copyObject(p.value);
+            auto settings = copyObject(op["proposed"]);
+            overlayProperties(settings, entry[p.name]);
+            put(op, "user", entry[p.name]);
+            put(op, "value", settings);
+            put(plan, p.name, op);
+        }
+    t.plan = std::move(plan);
+}
+inline void reflectReview(Review &r, const var &before, const var &after) {
+    std::map<String, var> prior, changed;
+    if (auto *p = before.getDynamicObject())
+        for (auto &entry : p->getProperties())
+            prior.emplace(entry.name.toString(), entry.value);
+    if (auto *p = after.getDynamicObject())
+        for (auto &entry : p->getProperties()) {
+            auto name = entry.name.toString();
+            auto i = prior.find(name);
+            if (i == prior.end() || i->second.getDynamicObject() != entry.value.getDynamicObject())
+                changed.emplace(name, entry.value);
+        }
+    for (auto &t : r.tracks)
+        if (auto i = changed.find(t.name); i != changed.end()) reflectDecisions(t, prior[t.name], i->second);
+}
 inline bool saveInclusion(const File &file, var &state, const Track &t, bool on) {
     bool empty = warningOf(t, "Empty"), duplicate = warningOf(t, "Duplicate");
     if (empty && duplicate)

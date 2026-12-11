@@ -218,6 +218,7 @@ class SnapshotCapture final : private juce::Timer {
         panel->sync();
         panel->accept.onClick();
         panel.reset();
+        w.saves.flush();
         auto disk = readState(w.settings, w.opened.session);
         require(closed && (double)disk["hunYinQi"]["master"] == -4.5 &&
                     juce::JSON::toString(disk["hunYinQi"]["markers"]).contains("Saved verse"),

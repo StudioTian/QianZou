@@ -264,8 +264,7 @@ String documentText(const File &f) {
     }
     return ext == ".rtf" ? rtf(f.loadFileAsString()) : f.loadFileAsString().trim();
 }
-var readDocuments(const Session &s) {
-    juce::Array<var> all;
+static StringArray documentNames(const Session &s) {
     auto names = s.notes;
     if (!s.archive && s.trackRoot.isDirectory()) {
         names.clear();
@@ -274,6 +273,17 @@ var readDocuments(const Session &s) {
                 names.add(f.getFileName());
     }
     names.sortNatural();
+    return names;
+}
+String documentSignature(const Session &s) {
+    String signature;
+    for (auto &name : documentNames(s))
+        signature += name + "|" + juce::SHA256(s.trackRoot.getChildFile(name)).toHexString() + "\n";
+    return juce::SHA256(signature.toRawUTF8(),signature.getNumBytesAsUTF8()).toHexString();
+}
+var readDocuments(const Session &s) {
+    juce::Array<var> all;
+    auto names = documentNames(s);
     for (auto n : names) {
         auto d = object();
         put(d, "name", n);

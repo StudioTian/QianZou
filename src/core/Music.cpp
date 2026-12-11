@@ -454,23 +454,37 @@ var musicalDecisions(const var &analysis, const var &state) {
     put(m, "markers", parts);
     return m;
 }
+static String trackSignature(const Review &r) {
+    String signature = "M4-music-4";
+    for (auto &t : r.tracks) {
+        if (t.parent.isNotEmpty()) continue;
+        signature += "|" + t.name + "|" + t.data["pcmHash"].toString() + "|" + t.data["rate"].toString() + "|" +
+                     t.data["samples"].toString() + "|" + t.classification.label() + "|" + t.sourceGroup + "|" +
+                     t.partner + String(int(t.enabled)) + String(int(t.removed));
+    }
+    return juce::SHA256(signature.toRawUTF8(), signature.getNumBytesAsUTF8()).toHexString();
+}
+bool musicInputsChanged(const Session &s, const Review &r) {
+    return s.musicalAnalysis["inputKey"].toString() != trackSignature(r) ||
+           s.musicalAnalysis["documentSignature"].toString() != documentSignature(s);
+}
 void analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state, const Cancel &cancel) {
+    auto key = trackSignature(r);
+    auto documents = documentSignature(s);
+    if (s.musicalAnalysis["inputKey"].toString() == key && s.musicalAnalysis["documentSignature"].toString() == documents) {
+        applyPlans(r, s, state);
+        return;
+    }
     auto docs = readDocuments(s);
     auto json = juce::JSON::toString(docs, true);
     auto documentId = String::toHexString(json.hashCode64());
-    auto inputs = s.musicalAnalysis.isObject() ? s.musicalAnalysis.clone() : object();
+    auto inputs = copyObject(s.musicalAnalysis);
     put(inputs, "documents", docs);
     put(inputs, "documentId", documentId);
     s.musicalAnalysis = inputs;
     applyPlans(r, s, state);
     std::erase_if(r.tracks, [](const Track& t){return t.parent.isNotEmpty();});
-    String signature = "M4-music-3";
-    for (auto &t : r.tracks)
-        signature += "|" + t.name + "|" + t.data["pcmHash"].toString() + "|" + t.data["rate"].toString() + "|" +
-                     t.data["samples"].toString() + "|" + t.classification.label() + String((int)t.enabled) +
-                     String((int)t.removed);
-    auto file = prefs.cache.getChildFile("music").getChildFile(
-        juce::SHA256(signature.toRawUTF8(), signature.getNumBytesAsUTF8()).toHexString() + ".json");
+    auto file = prefs.cache.getChildFile("music").getChildFile(key + ".json");
     auto analysis = juce::JSON::parse(file);
     if (!analysis.hasProperty("detected")) {
         analysis = object();
@@ -610,6 +624,8 @@ void analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
         put(analysis, "duiQi", duiQiSettings);
         saveJson(file, analysis);
     }
+    put(analysis, "inputKey", key);
+    put(analysis, "documentSignature", documents);
     put(analysis, "documents", docs);
     put(analysis, "documentId", documentId);
     s.musicalAnalysis = analysis;

@@ -207,6 +207,9 @@ void applyKuanDu(Audio &a, double sr, const var &w) {
         auto i = (size_t)pos;
         return std::lerp(x[i], x[std::min(i + 1, x.size() - 1)], pos - i);
     };
+    const double freq = std::clamp((double)w.getProperty("rate", .45), .1, 2.);
+    const double modulation = std::min(.8 * delay, sr * std::expm1(std::log(2.) *
+        std::clamp((double)w.getProperty("depth", 3.), 1., 8.) / 1200.) / (2 * std::numbers::pi * freq));
     double energy = 0, side = 0;
     std::vector<double> y(x.size());
     for (size_t i = 0; i < x.size(); ++i) {
@@ -214,13 +217,7 @@ void applyKuanDu(Audio &a, double sr, const var &w) {
             y[i] = lag(i - delay);
         else if (mode == "Chorus") {
             for (int v = 0; v < voices; ++v) {
-                double freq = std::clamp((double)w.getProperty("rate", .45), .1, 2.);
-                double depth =
-                    sr *
-                    std::expm1(std::log(2.) * std::clamp((double)w.getProperty("depth", 3.), 1., 8.) / 1200.) /
-                    (2 * std::numbers::pi * freq);
-                y[i] += lag(i - delay -
-                            std::min(.8 * delay, depth) *
+                y[i] += lag(i - delay - modulation *
                                 std::sin(2 * std::numbers::pi * (freq * i / sr + (double)v / voices)));
             }
             y[i] /= voices;
