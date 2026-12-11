@@ -37,7 +37,7 @@ struct TinySession {
     Settings prefs;
     std::map<String, var> data;
     var state = object();
-    TinySession(const File &root, int count) : prefs(Settings::load(root.getChildFile("profile"))) {
+    TinySession(const File &root, int count, int frames = 8192) : prefs(Settings::load(root.getChildFile("profile"))) {
         session.source = session.trackRoot = root.getChildFile("tracks");
         require(session.source.createDirectory().wasOk(), "fixture directory");
         for (int i = 0; i < count; ++i) {
@@ -49,14 +49,14 @@ struct TinySession {
                 stream,
                 juce::AudioFormatWriterOptions{}.withSampleRate(16000).withNumChannels(1).withBitsPerSample(24));
             require(writer != nullptr, "fixture writer");
-            juce::AudioBuffer<float> audio(1, 8192);
+            juce::AudioBuffer<float> audio(1, frames);
             for (int j = 0; j < audio.getNumSamples(); ++j)
                 audio.setSample(0, j, float(.1 * std::cos((i + 1) * j * .01)));
-            require(writer->writeFromAudioSampleBuffer(audio, 0, 8192), "fixture write");
+            require(writer->writeFromAudioSampleBuffer(audio, 0, frames), "fixture write");
             writer.reset();
             auto m = object();
             put(m, "rate", 16000);
-            put(m, "samples", 8192);
+            put(m, "samples", frames);
             put(m, "channels", 1);
             put(m, "rms", -20.);
             put(m, "pcmHash", juce::SHA256(file).toHexString());
@@ -498,6 +498,61 @@ class SnapshotCapture {
         }
         resume.set_value();
         require(continuous, "startup lost audio while the page reader was blocked");
+    }
+    static void steadySpoolReadAhead(const File &root) {
+        constexpr int rate = 16000;
+        TinySession song(root.getChildFile("steady-read-ahead"), 1, 16 * rate);
+        HunYinQiDesk desk(song.review, {});
+        auto sec = prepareSection(song.session, song.review, desk, song.prefs, rate, {0, 16},
+                                  {}, {}, {}, {}, true);
+        auto &pages = *sec->pages;
+        auto resident = [&](size_t page, bool seek) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            do {
+                int pin = -1;
+                auto *block = pages.acquire(page, pin, seek);
+                bool wet = block && !block->stems.front().after.empty();
+                pages.release(pin);
+                if (wet) return true;
+                juce::Thread::sleep(1);
+            } while (!pages.failed() && std::chrono::steady_clock::now() < deadline);
+            return false;
+        };
+        require(resident(3, false), "initial processed pages never became ready");
+        require(resident(8, true) && resident(11, false), "steady playback window never became ready");
+        auto expected = pages.offline.stem(0, 12 * rate, rate, true);
+        auto files = song.prefs.cache.getChildFile("hunYinQi").findChildFiles(File::findFiles, false, "*.pcm");
+        require(files.size() == 1, "expected one processed file");
+        auto delayed = files[0].withFileExtension("offline");
+        require(files[0].moveFileTo(delayed), "could not suspend processed file access");
+        auto restore = juce::ScopeGuard{[&] { delayed.moveFileTo(files[0]); }};
+
+        require(resident(9, true) && resident(12, false),
+                "steady playback reopened the processed file between adjacent pages");
+        int pin = -1;
+        auto *next = pages.acquire(12, pin, false);
+        bool exact = next && next->stems.front().after == expected;
+        pages.release(pin);
+        require(exact, "prefetched processed samples changed across a page boundary");
+        auto player = std::make_unique<HunYinQiPlayer>();
+        player->prepareToPlay(256, rate);
+        MonitorSettings monitor;
+        monitor.after = true;
+        player->update(sec, desk, -3., monitor);
+        player->seek(9.);
+        player->running = true;
+        juce::AudioBuffer<float> bus(2, 256);
+        for (int at = 9 * rate; at < 12 * rate;) {
+            if (at == 9 * rate + 256) {
+                desk.channels.front().pan = .5;
+                player->update(sec, desk, -3., monitor);
+            }
+            int n = std::min(256, 12 * rate - at);
+            player->getNextAudioBlock({&bus, 0, n});
+            at += n;
+            require(std::llround(player->position() * rate) == at && bus.getMagnitude(0, n) > 0,
+                    "steady playback lost a callback during a control edit");
+        }
     }
     static void readAheadDuringRefresh() {
         struct SlowRead {
@@ -1021,6 +1076,7 @@ int mixerStressChecks(const File &root, String only) {
     run("superseded publication", [] { SnapshotCapture::supersededPublication(); });
     run("partial publications", [&] { SnapshotCapture::partialPublications(s, style); });
     run("startup without reader", [&] { SnapshotCapture::startupWithoutReader(s); });
+    run("steady spool read-ahead", [&] { SnapshotCapture::steadySpoolReadAhead(root); });
     run("read-ahead during refresh", [] { SnapshotCapture::readAheadDuringRefresh(); });
 #if JUCE_MAC || JUCE_LINUX
     run("idle playback pages", [] { SnapshotCapture::playbackPageResidency(); });

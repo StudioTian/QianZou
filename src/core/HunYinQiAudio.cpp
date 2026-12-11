@@ -202,8 +202,8 @@ Spool writeSpool(const std::shared_ptr<File> &file, const StemAudio &stem, const
 #if JUCE_MAC || JUCE_LINUX
 class WindowInput final : public juce::InputStream {
   public:
-    explicit WindowInput(const File &file)
-        : length(file.getSize()), fd(::open(file.getFullPathName().toRawUTF8(), O_RDONLY)) {
+    WindowInput(const File &file, juce::int64 bytes)
+        : length(bytes), fd(::open(file.getFullPathName().toRawUTF8(), O_RDONLY)) {
         if (fd < 0) return;
 #if JUCE_MAC
         ::fcntl(fd, F_RDAHEAD, 0);
@@ -241,13 +241,10 @@ class WindowInput final : public juce::InputStream {
 #else
 class WindowInput final : public juce::InputStream {
   public:
-    explicit WindowInput(const File &file)
+    WindowInput(const File &file, juce::int64 bytes)
         : handle(CreateFileW(file.getFullPathName().toWideCharPointer(), GENERIC_READ,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                             FILE_ATTRIBUTE_NORMAL, nullptr)) {
-        LARGE_INTEGER size{};
-        if (openedOk() && GetFileSizeEx(handle, &size)) length = size.QuadPart;
-    }
+                             FILE_ATTRIBUTE_NORMAL, nullptr)), length(bytes) {}
     ~WindowInput() override {
         if (openedOk()) CloseHandle(handle);
     }
@@ -276,19 +273,51 @@ class WindowInput final : public juce::InputStream {
 };
 #endif
 
-Audio readSpool(const Spool &p, int64_t start, size_t frames) {
-    Audio out(p.channels, std::vector<double>(frames));
+struct SpoolWindow {
+    std::shared_ptr<File> file;
+    int64_t start = 0;
+    size_t frames = 0;
+    std::vector<float> samples;
+};
+Audio readSpool(const Spool &p, int64_t start, size_t frames, SpoolWindow *window = nullptr, size_t bytes = 0) {
+    Audio out(p.channels);
+    for (auto &ch : out) ch.resize(frames);
     size_t count = size_t(std::clamp<int64_t>(p.stored - start, 0, frames));
     if (!count) return out;
-    WindowInput in(*p.file);
-    require(in.openedOk(), "Cannot read mixer cache");
-    thread_local std::vector<float> buffer;
-    buffer.resize(count);
-    for (int c = 0; c < p.storedChannels(); ++c) {
-        require(in.setPosition((p.stored * c + start) * 4) &&
-                    in.read(buffer.data(), int(count * 4)) == int(count * 4),
+
+    auto read = [&](WindowInput &in, int c, float *dest, size_t n) {
+        require(in.setPosition((p.stored * c + start) * 4) && in.read(dest, int(n * 4)) == int(n * 4),
                 "Incomplete mixer cache");
-        std::copy_n(buffer.data(), count, out[c].begin());
+    };
+    const int channels = p.storedChannels();
+    const auto fileBytes = p.stored * channels * int64_t(sizeof(float));
+    const size_t capacity = bytes / (sizeof(float) * channels);
+    if (window && capacity >= count) {
+        if (window->file != p.file || start < window->start ||
+            uint64_t(start - window->start) + count > window->frames) {
+            WindowInput in(*p.file, fileBytes);
+            require(in.openedOk(), "Cannot read mixer cache");
+            auto n = size_t(std::min<int64_t>(std::max(count, capacity / frames * frames), p.stored - start));
+            if (window->samples.empty()) window->samples.resize(bytes / sizeof(float));
+            for (int c = 0; c < channels; ++c)
+                read(in, c, window->samples.data() + c * n, n);
+            window->file = p.file;
+            window->start = start;
+            window->frames = n;
+        }
+        for (int c = 0; c < channels; ++c) {
+            auto offset = c * window->frames + size_t(start - window->start);
+            std::copy_n(window->samples.data() + offset, count, out[c].begin());
+        }
+    } else {
+        WindowInput in(*p.file, fileBytes);
+        require(in.openedOk(), "Cannot read mixer cache");
+        thread_local std::vector<float> buffer;
+        buffer.resize(count);
+        for (int c = 0; c < channels; ++c) {
+            read(in, c, buffer.data(), count);
+            std::copy_n(buffer.data(), count, out[c].begin());
+        }
     }
     if (p.rightFromLeft)
         juce::FloatVectorOperations::copyWithMultiply(out[1].data(), out[0].data(), double(p.rightFromLeft),
@@ -388,7 +417,7 @@ class SourceFile {
                     std::memcpy(out, bytes.data() + offset, size_t(n));
                 } else {
                     auto &handle = *source.current;
-                    if (!handle) handle.emplace(source.file);
+                    if (!handle) handle.emplace(source.file, length);
                     require(handle->openedOk() && handle->setPosition(pos), "Cannot read " + source.file.getFileName());
                     if (n < int(bytes.size())) {
                         start = pos;
@@ -470,6 +499,9 @@ struct SectionSources {
     int rate;
     Stretch stretch;
     std::vector<AudioRoute> routes;
+    // Only the read-ahead producer and its disjoint route jobs use these windows.
+    std::vector<SpoolWindow> spoolWindows;
+    size_t spoolBytes = 0;
     File reference;
     double referenceOffset = std::numeric_limits<double>::quiet_NaN();
     std::mutex mutex;
@@ -504,13 +536,15 @@ struct SectionSources {
         b->frames = frames;
         int64_t start = std::llround(stretch.start * rate) + int64_t(pos);
         b->stems.resize(snapshot.size());
+        const bool prefetch = MixerReadThreads::readingAhead();
+        if (prefetch) spoolWindows.resize(snapshot.size());
         readRoutes(snapshot.size(), [&](size_t i) {
             auto &route = snapshot[i];
             auto &stem = b->stems[i];
             stem.id = route.id;
             stem.before = beforeWindow(route, start, frames, rate);
             if (route.after) {
-                stem.after = readSpool(*route.after, start, frames);
+                stem.after = readSpool(*route.after, start, frames, prefetch ? &spoolWindows[i] : nullptr, spoolBytes);
                 stem.silentAfter = start >= route.after->stored;
                 stem.clips = route.after->clips;
             }
@@ -889,7 +923,11 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     std::map<String, size_t> groupIndex;
     size_t lanes = sources->reference == File{} ? 0 : 2;
     int64_t originals = 0;
-    auto readBuffer = sourceBufferBytes(2 * order.size());
+    size_t inputs = 2 * order.size();
+    for (auto i : order)
+        if (tracks.at(desk.channels[i].id)->plan["joinTrack"].toString().isNotEmpty()) ++inputs;
+    auto readBuffer = sourceBufferBytes(inputs);
+    sources->spoolBytes = readBuffer;
     for (auto i : order) {
         auto &t = *tracks.at(desk.channels[i].id);
         auto [it, inserted] = groupIndex.emplace(t.sourceGroup, groups.size());
