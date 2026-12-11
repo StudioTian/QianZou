@@ -62,6 +62,7 @@ struct HunYinQiStem {
     String id;
     Audio before, after;
     std::vector<Clip> clips;
+    bool silentAfter = false;
 };
 struct HunYinQiBlock {
     std::vector<HunYinQiStem> stems;
@@ -76,7 +77,7 @@ class MixerPages {
         std::function<Audio(size_t route, size_t start, size_t frames, bool after)> stem;
         std::function<Audio(size_t start, size_t frames)> reference;
     };
-    static std::shared_ptr<MixerPages> stream(size_t pageFrames, size_t total, Reader, Offline = {});
+    static std::shared_ptr<MixerPages> stream(size_t pageFrames, size_t total, Reader, Offline = {}, size_t startupFrames = 0);
     const Offline offline;
     std::shared_ptr<const HunYinQiBlock> firstBlock() const;
     void refresh();
@@ -88,7 +89,7 @@ class MixerPages {
     const size_t pageFrames;
 
   private:
-    MixerPages(size_t frames, size_t total, Reader, Offline);
+    MixerPages(size_t frames, size_t total, Reader, Offline, size_t startupFrames);
     struct Data;
     std::unique_ptr<Data> data;
 };

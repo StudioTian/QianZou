@@ -10,6 +10,14 @@
 #include <stdexcept>
 
 namespace qianzou {
+var clipListData(const std::vector<Clip> &clips) {
+    juce::Array<var> rows;
+    for (auto &c : clips) {
+        juce::Array<var> a{c.start, c.end, c.fadeIn, c.fadeOut};
+        rows.add(a);
+    }
+    return rows;
+}
 namespace {
 void check(bool ok, String msg) {
     if (!ok)
@@ -20,14 +28,6 @@ String attr(const String &s) {
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
 }
 String rppName(String s) { return "\"" + s.replaceCharacters("\"\r\n", "'  ") + "\""; }
-var clipListData(const std::vector<Clip> &clips) {
-    juce::Array<var> rows;
-    for (auto &c : clips) {
-        juce::Array<var> a{c.start, c.end, c.fadeIn, c.fadeOut};
-        rows.add(a);
-    }
-    return rows;
-}
 struct Item {
     const Track *t;
     Prepared p;

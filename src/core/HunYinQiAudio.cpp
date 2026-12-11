@@ -1,6 +1,7 @@
 #include "RenderMedia.h"
 #include "TiaoPingQi.h"
 #include "HunYinQi.h"
+#include "HunYinQiReaders.h"
 #include "XiaoGuoQiChuanJie.h"
 #include <numeric>
 #include <bit>
@@ -21,7 +22,7 @@
 #elif JUCE_MAC
 #include <mach/mach.h>
 #elif JUCE_LINUX
-#include <unistd.h>
+#include <sys/resource.h>
 #endif
 namespace qianzou {
 namespace {
@@ -243,8 +244,10 @@ class WindowInput final : public juce::InputStream {
     explicit WindowInput(const File &file)
         : handle(CreateFileW(file.getFullPathName().toWideCharPointer(), GENERIC_READ,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr)),
-          length(file.getSize()) {}
+                             FILE_ATTRIBUTE_NORMAL, nullptr)) {
+        LARGE_INTEGER size{};
+        if (openedOk() && GetFileSizeEx(handle, &size)) length = size.QuadPart;
+    }
     ~WindowInput() override {
         if (openedOk()) CloseHandle(handle);
     }
@@ -269,7 +272,7 @@ class WindowInput final : public juce::InputStream {
 
   private:
     HANDLE handle;
-    juce::int64 length, pos = 0;
+    juce::int64 length = 0, pos = 0;
 };
 #endif
 
@@ -337,19 +340,21 @@ Audio sourceWindow(juce::AudioFormatReader &reader, int64_t start, size_t frames
 Audio referenceBlock(juce::AudioFormatReader &reader, double start, size_t frames, int rate) {
     return sourceWindow(reader, std::llround(start * rate), frames, rate, 2);
 }
+size_t sourceBufferBytes(size_t sources) {
+    return std::min<size_t>(512u << 10, (64u << 20) / std::max<size_t>(1, sources));
+}
 class SourceFile {
   public:
-    explicit SourceFile(File source) : file(std::move(source)) {}
+    SourceFile(File source, size_t bytes) : file(std::move(source)), bufferBytes(bytes) {}
     Audio read(int64_t start, size_t n, int rate, int channels = 64) {
         const bool wav = file.hasFileExtension("wav;bwf");
         if (!wav && !file.hasFileExtension("aif;aiff;aifc"))
             return sourceWindow(*openAudio(file), start, n, rate, channels);
         std::lock_guard lock(mutex);
-        WindowInput input(file);
-        require(input.openedOk(), "Cannot read " + file.getFileName());
-        juce::ScopedValueSetter binding(current, &input);
+        std::optional<WindowInput> handle;
+        juce::ScopedValueSetter binding(current, &handle);
         if (!reader) {
-            auto stream = std::make_unique<Stream>(current);
+            auto stream = std::make_unique<Stream>(*this);
             if (wav)
                 reader.reset(juce::WavAudioFormat{}.createReaderFor(stream.release(), true));
             else
@@ -363,19 +368,54 @@ class SourceFile {
   private:
     class Stream final : public juce::InputStream {
       public:
-        explicit Stream(WindowInput *&fileStream) : input(fileStream) {}
-        juce::int64 getTotalLength() override { return input->getTotalLength(); }
-        int read(void *dest, int n) override { return input->read(dest, n); }
-        juce::int64 getPosition() override { return input->getPosition(); }
-        bool setPosition(juce::int64 pos) override { return input->setPosition(pos); }
-        bool isExhausted() override { return input->isExhausted(); }
+        explicit Stream(SourceFile &f) : source(f), length(f.file.getSize()),
+            bytes(size_t(std::min<juce::int64>(length, f.bufferBytes))) {}
+        juce::int64 getTotalLength() override { return length; }
+        juce::int64 getPosition() override { return pos; }
+        bool setPosition(juce::int64 at) override {
+            pos = std::clamp<juce::int64>(at, 0, length);
+            return at == pos;
+        }
+        bool isExhausted() override { return pos >= length; }
+        int read(void *dest, int requested) override {
+            int done = 0;
+            while (done < requested && pos < length) {
+                int n = requested - done;
+                auto *out = static_cast<char *>(dest) + done;
+                if (pos >= start && pos - start < filled) {
+                    auto offset = int(pos - start);
+                    n = std::min(n, filled - offset);
+                    std::memcpy(out, bytes.data() + offset, size_t(n));
+                } else {
+                    auto &handle = *source.current;
+                    if (!handle) handle.emplace(source.file);
+                    require(handle->openedOk() && handle->setPosition(pos), "Cannot read " + source.file.getFileName());
+                    if (n < int(bytes.size())) {
+                        start = pos;
+                        filled = handle->read(bytes.data(), int(bytes.size()));
+                        if (filled <= 0) break;
+                        continue;
+                    }
+                    n = handle->read(out, n);
+                    if (n <= 0) break;
+                }
+                pos += n;
+                done += n;
+            }
+            return done;
+        }
 
       private:
-        WindowInput *&input;
+        SourceFile &source;
+        const juce::int64 length;
+        juce::int64 pos = 0, start = 0;
+        int filled = 0;
+        std::vector<char> bytes;
     };
     File file;
+    size_t bufferBytes;
     std::mutex mutex;
-    WindowInput *current = nullptr;
+    std::optional<WindowInput> *current = nullptr;
     std::unique_ptr<juce::AudioFormatReader> reader;
 };
 struct AudioRoute {
@@ -389,8 +429,28 @@ Audio beforeWindow(const AudioRoute &route, int64_t start, size_t length, int ra
         audio.push_back(std::move(route.right->read(start, length, rate, 1).front()));
     return audio;
 }
+class MixerJobs {
+  public:
+    explicit MixerJobs(juce::ThreadPool &workers) : pool(workers) {}
+    template <class F> void add(F fn) {
+        auto task = std::make_shared<std::packaged_task<void()>>(std::move(fn));
+        results.push_back(task->get_future());
+        pool.addJob([task] { (*task)(); });
+    }
+    void get() {
+        for (auto &result : results) result.get();
+    }
+    ~MixerJobs() {
+        for (auto &result : results)
+            if (result.valid()) result.wait();
+    }
+  private:
+    juce::ThreadPool &pool;
+    std::vector<std::future<void>> results;
+};
 template <class Read> void readRoutes(size_t count, Read read) {
-    if (count < 64) {
+    auto *readers = MixerReadThreads::forRoutes(count);
+    if (!readers) {
         for (size_t i = 0; i < count; ++i)
             read(i);
         return;
@@ -401,12 +461,10 @@ template <class Read> void readRoutes(size_t count, Read read) {
             for (auto i = begin; i < std::min(count, begin + 8); ++i)
                 read(i);
     };
-    std::array<std::future<void>, 3> workers;
-    for (auto &worker : workers)
-        worker = std::async(std::launch::async, work);
+    MixerJobs jobs(*readers);
+    for (int i = 0; i < readers->getNumThreads(); ++i) jobs.add(work);
     work();
-    for (auto &worker : workers)
-        worker.get();
+    jobs.get();
 }
 struct SectionSources {
     int rate;
@@ -453,6 +511,7 @@ struct SectionSources {
             stem.before = beforeWindow(route, start, frames, rate);
             if (route.after) {
                 stem.after = readSpool(*route.after, start, frames);
+                stem.silentAfter = start >= route.after->stored;
                 stem.clips = route.after->clips;
             }
         });
@@ -537,6 +596,7 @@ var cuHunState(const HunYinQiDesk &desk) {
 }
 void prepareCuHunSection(const File &root, const var &manifest, const SectionUpdate &publish, const Cancel &cancel,
                          std::function<void(bool)> notice, String referenceChoice, const Settings *prefs) {
+    MixerReadThreads readers(juce::Thread::Priority::normal);
     struct Stem {
         String id;
         std::shared_ptr<SourceFile> file;
@@ -573,14 +633,20 @@ void prepareCuHunSection(const File &root, const var &manifest, const SectionUpd
         stem.id = row["original"].toString();
         auto path = row["path"].toString();
         auto reader = open(path);
-        stem.file = std::make_shared<SourceFile>(root.getChildFile(path));
+        stem.file = std::make_shared<SourceFile>(root.getChildFile(path), sourceBufferBytes(rows.size()));
         stem.quChuJingYin = (bool)row["stripped"] && !(bool)manifest["quChuJingYinBaked"];
         auto clips = row["clips"];
-        for (int j = 0; j < clips.size(); ++j) {
-            const auto &clip = clips[j];
-            require(clip.size() == 4, "Invalid rendered clip in " + path);
-            stem.clips.push_back({clip[0], clip[1], clip[2], clip[3]});
-        }
+        auto number = [](const var &v) { return v.isInt() || v.isInt64() || v.isDouble(); };
+        auto addClip = [&](const var &v) {
+            auto *tuple = v.getArray();
+            require(tuple && tuple->size() == 4 && std::all_of(tuple->begin(), tuple->end(), number),
+                    "Invalid rendered clip in " + path);
+            stem.clips.push_back({v[0], v[1], v[2], v[3]});
+        };
+        if (clips.isArray() && clips.size() && number(clips[0])) addClip(clips);
+        else if (auto *list = clips.getArray())
+            for (auto &clip : *list) addClip(clip);
+        else require(clips.isVoid(), "Invalid rendered clip list in " + path);
         stem.envelope = readEnvelope(row["levelEnvelope"]);
         channels += std::min(2u, reader->numChannels);
     }
@@ -659,7 +725,7 @@ void prepareCuHunSection(const File &root, const var &manifest, const SectionUpd
     };
     const bool stream = channels * double(length) * sizeof(double) > (64u << 20);
     if (stream) {
-        section->pages = MixerPages::stream(pageSize(channels, rate), length, read, {readStem, readReference});
+        section->pages = MixerPages::stream(pageSize(channels, rate), length, read, {readStem, readReference}, 2u * rate);
         section->blocks.push_back(section->pages->firstBlock());
         section->ready = length;
         if (publish) publish(std::make_shared<HunYinQiSection>(*section));
@@ -777,6 +843,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                                                       const Cancel &cancel, std::function<void(bool)>,
                                                       const std::function<void(int)> &channelsPrepared, bool live,
                                                       const std::function<StringArray()> &priority) {
+    MixerReadThreads readers(juce::Thread::Priority::normal);
     require(rate >= 4000 && rate <= 768000 && stretch.start >= 0 && stretch.length > 0 &&
                 (stretch.start + stretch.length) * rate < double(INT64_MAX),
             "Invalid Mixer stretch");
@@ -822,6 +889,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     std::map<String, size_t> groupIndex;
     size_t lanes = sources->reference == File{} ? 0 : 2;
     int64_t originals = 0;
+    auto readBuffer = sourceBufferBytes(2 * order.size());
     for (auto i : order) {
         auto &t = *tracks.at(desk.channels[i].id);
         auto [it, inserted] = groupIndex.emplace(t.sourceGroup, groups.size());
@@ -829,8 +897,8 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
         groups[it->second].members.push_back(sources->routes.size());
         auto file = s.trackRoot.getChildFile(t.sourceName());
         auto right = t.plan["joinTrack"].toString();
-        auto joined = right.isEmpty() ? nullptr : std::make_shared<SourceFile>(s.trackRoot.getChildFile(right));
-        sources->routes.push_back({t.name, std::make_shared<SourceFile>(file), std::move(joined), {}});
+        auto joined = right.isEmpty() ? nullptr : std::make_shared<SourceFile>(s.trackRoot.getChildFile(right), readBuffer);
+        sources->routes.push_back({t.name, std::make_shared<SourceFile>(file, readBuffer), std::move(joined), {}});
         auto nc = std::max(1, int(t.data["channels"]));
         lanes += right.isEmpty() ? nc + std::max(2, nc) : 4;
         if (t.parent.isEmpty()) originals += file.getSize();
@@ -887,7 +955,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
         section->pages = MixerPages::stream(
             pageSize(lanes, rate), total, [sources](size_t pos, size_t n) { return sources->read(pos, n); },
             {[sources](size_t i, size_t pos, size_t n, bool wet) { return sources->readStem(i, pos, n, wet); },
-             [sources](size_t pos, size_t n) { return sources->readReference(pos, n); }});
+             [sources](size_t pos, size_t n) { return sources->readReference(pos, n); }}, 2u * rate);
         section->blocks.push_back(section->pages->firstBlock());
         section->ready = total;
         section->preparingAfter = true;
@@ -901,21 +969,26 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     std::atomic<bool> failed{false};
     auto last = std::chrono::steady_clock::now();
     StringArray notices;
-    std::future<void> reference;
-    if (sources->reference != File{})
-        reference = std::async(std::launch::async, [&] {
-            auto timing = referenceTiming(s, r, prefs, ref, cancel);
-            {
-                std::lock_guard lock(sources->mutex);
-                sources->referenceOffset = timing.offset;
-            }
-            std::lock_guard lock(publisher);
-            section->referenceInfo = timing.description();
-            if (section->pages) {
-                section->pages->refresh();
-                emit();
-            }
-        });
+    auto lowerPriority = [] {
+#if JUCE_LINUX
+        // JUCE's non-realtime thread priorities have no native effect on Linux.
+        setpriority(PRIO_PROCESS, 0, std::max(5, getpriority(PRIO_PROCESS, 0)));
+#endif
+    };
+    auto alignReference = [&] {
+        lowerPriority();
+        auto timing = referenceTiming(s, r, prefs, ref, cancel);
+        {
+            std::lock_guard lock(sources->mutex);
+            sources->referenceOffset = timing.offset;
+        }
+        std::lock_guard lock(publisher);
+        section->referenceInfo = timing.description();
+        if (section->pages) {
+            section->pages->refresh();
+            emit();
+        }
+    };
     auto process = [&](Group &group) {
         auto prefix = group.prefix.isEmpty() ? signature(group) : group.prefix;
         auto path = [&](String id) { return lease(dir.getChildFile(sha(prefix + id) + ".pcm")); };
@@ -1013,9 +1086,15 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     const auto limit = std::min<uint64_t>(1024ull << 20, freeMemory() / 2);
     uint64_t inUse = 0;
     std::condition_variable released;
-    std::vector<std::future<void>> jobs;
-    for (size_t i = 0; i < std::min<size_t>(4, groups.size()); ++i)
-        jobs.push_back(std::async(std::launch::async, [&] {
+    int workers = std::min<int>(std::clamp(juce::SystemStats::getNumCpus() - 1, 1, 4), int(groups.size()));
+    juce::ThreadPool pool(juce::ThreadPoolOptions{}.withThreadName("Mixer DSP")
+                              .withNumberOfThreads(std::max(1, workers))
+                              .withDesiredThreadPriority(juce::Thread::Priority::low));
+    MixerJobs jobs(pool);
+    if (sources->reference != File{}) jobs.add(alignReference);
+    for (int i = 0; i < workers; ++i)
+        jobs.add([&] {
+            lowerPriority();
             try {
                 for (;;) {
                     checkCancel(cancel);
@@ -1066,10 +1145,8 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                 released.notify_all();
                 throw;
             }
-        }));
-    for (auto &job : jobs)
-        job.get();
-    if (reference.valid()) reference.get();
+        });
+    jobs.get();
     section->xiaoGuoQiChuanJieNotice = notices.joinIntoString("  /  ");
     section->preparingAfter = false;
     if (streamed) {

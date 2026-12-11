@@ -88,7 +88,7 @@ juce_add_console_app(qianzou_stress PRODUCT_NAME qianzou_stress NEEDS_CURL ${qia
 target_sources(qianzou_stress PRIVATE tools/MixerStress.cpp)
 target_link_libraries(qianzou_stress PRIVATE qianzou_gui)
 if(WIN32)
-    target_link_libraries(qianzou_stress PRIVATE psapi)
+    target_link_libraries(qianzou_stress PRIVATE psapi avrt)
 endif()
 
 juce_add_console_app(qianzou_tests PRODUCT_NAME qianzou_tests NEEDS_CURL ${qianzou_curl})

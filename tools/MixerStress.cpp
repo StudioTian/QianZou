@@ -16,7 +16,7 @@
 #endif
 #include <windows.h>
 #include <psapi.h>
-#include <processsnapshot.h>
+#include <avrt.h>
 #else
 #include <dirent.h>
 #include <sys/resource.h>
@@ -52,29 +52,8 @@ uint64_t fileBytes(const File &dir, const String &pattern = "*") {
 }
 int descriptors() {
 #if JUCE_WINDOWS
-    HPSS snapshot{};
-    HPSSWALK marker{};
-    auto process = GetCurrentProcess();
-    if (PssCaptureSnapshot(
-            process, static_cast<PSS_CAPTURE_FLAGS>(PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_NAME_INFORMATION), 0,
-            &snapshot))
-        return -1;
-    int count = 0;
-    if (PssWalkMarkerCreate(nullptr, &marker))
-        count = -1;
-    else {
-        PSS_HANDLE_ENTRY entry{};
-        DWORD status;
-        while ((status = PssWalkSnapshot(snapshot, PSS_WALK_HANDLES, marker, &entry, sizeof(entry))) ==
-               ERROR_SUCCESS)
-            if (entry.TypeName &&
-                std::wstring_view(entry.TypeName, entry.TypeNameLength / sizeof(wchar_t)) == L"File")
-                ++count;
-        if (status != ERROR_NO_MORE_ITEMS) count = -1;
-        PssWalkMarkerFree(marker);
-    }
-    PssFreeSnapshot(process, snapshot);
-    return count;
+    DWORD count = 0;
+    return GetProcessHandleCount(GetCurrentProcess(), &count) ? int(count) : -1;
 #else
 #if JUCE_MAC
     auto *dir = opendir("/dev/fd");
@@ -110,7 +89,15 @@ struct Resources {
     std::atomic<int> maximum{0};
     File root;
     std::atomic<uint64_t> peakCache{0};
+    const int initial = descriptors();
     explicit Resources(File directory) : root(std::move(directory)) {}
+    String counts() const {
+#if JUCE_WINDOWS
+        return " max_fds=n/a max_process_handles=" + String(maximum.load()) + " initial_process_handles=" + String(initial);
+#else
+        return " max_fds=" + String(maximum.load());
+#endif
+    }
     void sampleDisk() {
         uint64_t bytes = 0;
         for (auto &path : root.findChildFiles(File::findFilesAndDirectories, false)) {
@@ -146,26 +133,88 @@ var fields(std::initializer_list<std::pair<const char *, var>> pairs) {
     return result;
 }
 
+struct Limits {
+    bool passed = true;
+    void maximum(const String &name, double actual, double limit) {
+        if (actual <= limit) return;
+        std::cerr << "FAIL " << name << "=" << actual << " limit<=" << limit << std::endl;
+        passed = false;
+    }
+    void positive(const String &name, double actual) {
+        if (actual > 0) return;
+        std::cerr << "FAIL " << name << "=" << actual << " limit>0" << std::endl;
+        passed = false;
+    }
+    void minimum(const String &name, double actual, double limit) {
+        if (actual >= limit) return;
+        std::cerr << "FAIL " << name << "=" << actual << " limit>=" << limit << std::endl;
+        passed = false;
+    }
+};
+
+class CallbackClock {
+  public:
+    void wait(size_t frame) {
+        auto deadline = origin + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(frame / double(rate)));
+#if JUCE_WINDOWS
+        if (timer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count() / 100;
+            if (due.QuadPart >= 0) return;
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
+                WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0) return;
+        }
+#endif
+        std::this_thread::sleep_until(deadline);
+    }
+#if JUCE_WINDOWS
+    ~CallbackClock() { if (timer) CloseHandle(timer); }
+#endif
+  private:
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point origin = Clock::now();
+#if JUCE_WINDOWS && defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_MODIFY_STATE | SYNCHRONIZE);
+#elif JUCE_WINDOWS
+    HANDLE timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+#endif
+};
+
 class OfflineAudioThread final : public juce::Thread {
   public:
     explicit OfflineAudioThread(std::function<void()> callback)
         : Thread("Mixer offline device"), work(std::move(callback)) {}
     std::future<void> begin() {
         auto complete = work.get_future();
+#if JUCE_WINDOWS
+        if (!startThread(Priority::highest)) throw std::runtime_error("Cannot start offline audio thread");
+#else
         const auto period = 1000. * quantum / rate;
-        auto options = RealtimeOptions{}
-                           .withPeriodMs(period)
-                           .withProcessingTimeMs(period / 4)
-                           .withMaximumProcessingTimeMs(period * 2 / 3);
+        auto options = RealtimeOptions{}.withPeriodMs(period).withProcessingTimeMs(period / 3)
+                                        .withMaximumProcessingTimeMs(period * 2 / 3);
         if (!startRealtimeThread(options) && !startThread(Priority::highest))
             throw std::runtime_error("Cannot start offline audio thread");
+#endif
         return complete;
     }
     ~OfflineAudioThread() override { waitForThreadToExit(-1); }
 
   private:
     std::packaged_task<void()> work;
-    void run() override { work(); }
+    void run() override {
+#if JUCE_WINDOWS
+        DWORD task = 0;
+        auto handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+        if (handle) AvSetMmThreadPriority(handle, AVRT_PRIORITY_NORMAL);
+        std::cout << "offline_audio_priority=" << (handle ? "MMCSS Pro Audio" : "highest") << std::endl;
+        work();
+        if (handle) AvRevertMmThreadCharacteristics(handle);
+#else
+        std::cout << "offline_audio_priority=" << (isRealtime() ? "realtime" : "highest") << std::endl;
+        work();
+#endif
+    }
 };
 
 var writeWave(const File &path, int track, int seconds, int channels) {
@@ -331,7 +380,7 @@ struct Fixture {
                         {"channels", channels},
                         {"rms", -20.},
                         {"stripped", true},
-                        {"clips", juce::Array<var>{juce::Array<var>{0., double(seconds), .005, .005}}},
+                        {"clips", clipListData({{0., double(seconds), .005, .005}})},
                         {"levelEnvelope", juce::Array<var>{juce::Array<var>{0., -1.}, juce::Array<var>{1., 2.}}}}));
         }
         session.references.add("Reference.wav");
@@ -547,15 +596,18 @@ class MixerStress final : private juce::Timer {
         auto work = threadMs() - cpu;
         std::cout << "action=" << name << " handler_ms=" << elapsed << " visible_ms=" << reflected
                   << " cpu_ms=" << work << std::endl;
-        require(applied && timing.within(reflected, work, 100., 500.), "Slow or stale action: " + name);
+        observeAction(name, reflected, work);
+        require(applied, "Action did not update the visible model synchronously: " + name);
     }
     std::function<void()> done;
-    void finish() {
-        if (earlyAudio.valid()) earlyAudio.get();
-        if (audio.valid()) audio.get();
+    String finish() {
+        for (auto *job : {&earlyAudio, &audio, &savedState}) {
+            if (!job->valid()) continue;
+            try { job->get(); }
+            catch (const std::exception &e) { error += (error.isEmpty() ? String{} : "\n") + e.what(); }
+        }
         device.reset();
-        if (error.isNotEmpty()) throw std::runtime_error(error.toStdString());
-        require(first > 0 && full > 0 && worstBlock > 0 && renderSeconds > 0, "Incomplete stress run");
+        earlyDevice.reset();
         preparationTickMs = panel->longestPreparationTickMs;
         publicationMs = panel->longestPublicationMs;
         auto at = now();
@@ -564,16 +616,17 @@ class MixerStress final : private juce::Timer {
         owner.reset();
         closeMs = now() - at;
         observe(closeMs, threadMs() - cpu, "close");
+        return error;
     }
-    double first = 0, firstAfter = 0, full = 0, stall = 0, openMs = 0, closeMs = 0, worstBlock = 0, audioMs = 0,
+    double first = 0, firstAfter = 0, full = 0, stall = 0, openMs = 0, closeMs = 0,
            renderSeconds = 0, preparationTickMs = 0, publicationMs = 0;
     const char *stallStage = "open";
     size_t underruns = 0, earlyUnderruns = 0;
-    double earlyWorst = 0;
+    CallbackTiming startup, playback;
+    Limits limits;
     double stallCpu = 0, maxMessageCpu = 0, controlMs = 0, controlCpuMs = 0, previewMs = 0, paintMs = 0;
-    double earlyWorstCpu = 0, worstBlockCpu = 0;
+    double slowCpuGap = 0;
     const char *slowControl = "";
-    bool messageOk = true, playbackOk = true, earlyPlaybackOk = true;
 
   private:
     Fixture &fixture;
@@ -595,8 +648,14 @@ class MixerStress final : private juce::Timer {
     std::future<void> audio, earlyAudio, savedState;
     std::unique_ptr<OfflineAudioThread> earlyDevice;
 
+    void observeAction(const String &name, double wall, double cpu) {
+        if (!timing.within(wall, cpu, 100., 500.)) {
+            limits.maximum(name + ".wall_ms", wall, timing.sharedRunner ? 500. : 100.);
+            if (timing.sharedRunner && wall > 100.) limits.maximum(name + ".cpu_ms", cpu, 100.);
+        }
+    }
     void observe(double elapsed, double cpu, const char *operation) {
-        messageOk &= timing.within(elapsed, cpu, 250., 1000.);
+        if (cpu > 250.) slowCpuGap = std::max(slowCpuGap, elapsed);
         maxMessageCpu = std::max(maxMessageCpu, cpu);
         if (elapsed <= stall) return;
         stall = elapsed;
@@ -626,8 +685,16 @@ class MixerStress final : private juce::Timer {
         player.running = true;
         juce::AudioBuffer<float> bus(2, quantum);
         double energy = 0;
-        double callbackMs = 0.;
-        auto origin = std::chrono::steady_clock::now();
+        auto &times = early ? startup : playback;
+#if JUCE_WINDOWS
+        DWORD adjustment = 0, increment = 0;
+        BOOL disabled = FALSE;
+        require(GetSystemTimeAdjustment(&adjustment, &increment, &disabled), "Cannot read Windows CPU clock increment");
+        const double cpuClockTickMs = double(increment) * .0001;
+#else
+        constexpr double cpuClockTickMs = 0.;
+#endif
+        CallbackClock cadence;
         size_t pos = 0, elapsedFrames = 0;
         double lastAdvance = now();
         while (pos < frames) {
@@ -637,34 +704,22 @@ class MixerStress final : private juce::Timer {
             auto at = now();
             player.audioDeviceIOCallbackWithContext(nullptr, 0, bus.getArrayOfWritePointers(), 2, n, {});
             auto elapsed = now() - at;
-            callbackMs += elapsed;
-            auto cost = elapsed * rate / (1000. * n);
-            auto work = (threadMs() - cpu) * rate / (1000. * n);
-            bool metDeadline = timing.within(cost, work, 1. / 1.5, 3.);
-            if (early) {
-                earlyWorst = std::max(earlyWorst, cost);
-                earlyWorstCpu = std::max(earlyWorstCpu, work);
-                earlyPlaybackOk &= metDeadline;
-            } else {
-                audioMs += elapsed;
-                worstBlock = std::max(worstBlock, cost);
-                worstBlockCpu = std::max(worstBlockCpu, work);
-                playbackOk &= metDeadline;
-            }
+            auto cpuMs = threadMs() - cpu;
             auto reached = size_t(std::llround((player.position() - section->stretch.start) * rate));
             require(reached >= pos && reached <= pos + n, "Unexpected playback position");
+            times.record({elapsed, cpuMs, 1000. * n / rate}, cpuClockTickMs, 1000. * (pos + n - reached) / rate);
             if (reached != pos + n) ++(early ? earlyUnderruns : underruns);
             if (reached > pos) lastAdvance = now();
-            require(now() - lastAdvance < 5000., "Playback stalled for five seconds");
+            auto stalled = now() - lastAdvance;
+            if (stalled >= 5000.)
+                throw std::runtime_error(("playback_stall_ms=" + String(stalled) + " limit<5000 at frame " +
+                                          String(juce::int64(pos))).toStdString());
             pos = reached;
             energy += bus.getRMSLevel(0, 0, n);
             elapsedFrames += n;
-            std::this_thread::sleep_until(origin +
-                                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                              std::chrono::duration<double>(elapsedFrames / double(rate))));
+            cadence.wait(elapsedFrames);
         }
         player.stop();
-        (early ? earlyPlaybackOk : playbackOk) &= callbackMs <= frames * (1000. / rate / 1.5);
         require(energy > 0 && std::isfinite(energy), "Silent or nonfinite offline render");
     }
     void timerCallback() override {
@@ -688,8 +743,10 @@ class MixerStress final : private juce::Timer {
             }
             lastChannels = channels;
             lastReady = ready;
-            require(t - lastProgress < std::max(300., panel->desk.duration * 3.) * 1000.,
-                    String("No progress during ") + stage);
+            auto timeoutMs = std::max(300., panel->desk.duration * 3.) * 1000.;
+            if (t - lastProgress >= timeoutMs)
+                throw std::runtime_error((String(stage) + " no_progress_ms=" + String(t - lastProgress) +
+                                          " limit<" + String(timeoutMs)).toStdString());
             if (edited) {
                 stage = "FX review";
                 if (panel->generation == editGeneration || panel->launched != panel->generation) return;
@@ -750,7 +807,7 @@ class MixerStress final : private juce::Timer {
                 earlyAudio.get();
                 std::cout << "Mixer initial_playback_s=" << std::min(2., panel->desk.duration)
                           << " early_underruns=" << earlyUnderruns << " early_worst_block_x="
-                          << (earlyWorst ? 1. / earlyWorst : 0.) << std::endl;
+                          << (startup.worstWall ? 1. / startup.worstWall : 0.) << std::endl;
             }
             if (!firstAfter && (rough || !panel->section->processed.empty())) {
                 auto &sec = *panel->section;
@@ -803,8 +860,7 @@ class MixerStress final : private juce::Timer {
                     auto wall = now() - at, work = threadMs() - cpuStart;
                     if (wall > controlMs) { controlMs = wall; slowControl = name; }
                     controlCpuMs = std::max(controlCpuMs, work);
-                    require(timing.within(wall, work, 100., 500.), "Slow channel control: " + String(name) +
-                            " wall_ms=" + String(wall) + " cpu_ms=" + String(work));
+                    observeAction(name, wall, work);
                 };
                 int i = edits * count / std::min(64, count);
                 control("select", [&] { panel->select(i, {}, false); });
@@ -910,11 +966,11 @@ int runSession(const File &root, int tracks, int seconds, StressTiming timing) {
     String error;
     MixerStress mix(fixture, style, false, timing), rough(fixture, style, true, timing);
     auto report = [&](MixerStress &test, String path) {
-        test.finish();
+        auto failure = test.finish();
         resources.sampleDisk();
         std::cout << path << " first_audio_s=" << test.first << " first_after_s=" << test.firstAfter
                   << " full_after_s=" << test.full
-                  << " track_seconds_per_wall_second=" << tracks * double(seconds) / test.full
+                  << " track_seconds_per_wall_second=" << (test.full ? tracks * double(seconds) / test.full : 0.)
                   << " source_bytes=" << sourceBytes << " peak_cache_temp_bytes=" << resources.peakCache.load()
                   << " rendered_s=" << test.renderSeconds << " max_message_ms=" << test.stall
                   << " max_message_cpu_ms=" << test.maxMessageCpu << " cpu_at_max_gap_ms=" << test.stallCpu
@@ -922,19 +978,39 @@ int runSession(const File &root, int tracks, int seconds, StressTiming timing) {
                   << " slowest_control=" << test.slowControl << " max_preview_ms=" << test.previewMs
                   << " max_snapshot_ms=" << test.paintMs
                   << " max_preparation_tick_ms=" << test.preparationTickMs << " max_publication_ms=" << test.publicationMs
-                  << " audio_x=" << test.renderSeconds * 1000 / test.audioMs
-                  << " worst_block_x=" << 1. / test.worstBlock << " open_ms=" << test.openMs
+                  << " audio_x=" << (test.playback.totalWall ? test.playback.totalPeriod / test.playback.totalWall : 0.)
+                  << " worst_block_x=" << (test.playback.worstWall ? 1. / test.playback.worstWall : 0.) << " open_ms=" << test.openMs
                   << " close_ms=" << test.closeMs << " max_message_stage=\"" << test.stallStage
                   << "\" underrun_blocks=" << test.underruns << " early_underruns=" << test.earlyUnderruns
-                  << " early_worst_block_x=" << (test.earlyWorst ? 1. / test.earlyWorst : 0.)
-                  << " worst_block_cpu_ratio=" << test.worstBlockCpu << " early_worst_block_cpu_ratio=" << test.earlyWorstCpu
-                  << " peak_rss_bytes=" << peakBytes() << " max_fds=" << resources.maximum.load() << std::endl;
-        ok &= test.first <= 5 && test.firstAfter > 0 && resources.peakCache <= 2 * sourceBytes &&
-              test.renderSeconds >= seconds && test.messageOk && test.playbackOk &&
-              !test.underruns && !test.earlyUnderruns && test.earlyPlaybackOk;
-        if (!test.messageOk || !test.playbackOk || !test.earlyPlaybackOk)
-            std::cerr << path << " timing gates: message_ok=" << test.messageOk << " playback_ok=" << test.playbackOk
-                      << " startup_playback_ok=" << test.earlyPlaybackOk << std::endl;
+                  << " early_worst_block_x=" << (test.startup.worstWall ? 1. / test.startup.worstWall : 0.)
+                  << " worst_block_cpu_ratio=" << test.playback.worstCpu << " early_worst_block_cpu_ratio=" << test.startup.worstCpu
+                  << " worst_block_index=" << test.playback.worstBlock << " early_worst_block_index=" << test.startup.worstBlock
+                  << " worst_window_cpu_ratio=" << test.playback.worstWindow
+                  << " early_worst_window_cpu_ratio=" << test.startup.worstWindow
+                  << " peak_rss_bytes=" << peakBytes() << resources.counts() << std::endl;
+        auto &limits = test.limits;
+        auto key = path + ".";
+        limits.positive(key + "first_audio_s", test.first);
+        limits.maximum(key + "first_audio_s", test.first, 5);
+        limits.positive(key + "first_after_s", test.firstAfter);
+        limits.positive(key + "full_after_s", test.full);
+        limits.minimum(key + "rendered_s", test.renderSeconds, seconds);
+        limits.maximum(key + "peak_cache_temp_bytes", resources.peakCache.load(), 2 * sourceBytes);
+        limits.maximum(key + "max_message_ms", test.stall, timing.sharedRunner ? 1000. : 250.);
+        if (timing.sharedRunner)
+            limits.maximum(key + "message_gap_ms_with_cpu_over_250ms", test.slowCpuGap, 250.);
+        limits.maximum(key + "underrun_blocks", test.underruns, 0);
+        limits.maximum(key + "early_underruns", test.earlyUnderruns, 0);
+        auto checkAudio = [&](const CallbackTiming &blocks, String prefix) {
+            limits.minimum(prefix + "callbacks", blocks.count, 1);
+            blocks.check(timing, [&](const char *metric, double actual, double limit) {
+                limits.maximum(prefix + metric, actual, limit);
+            });
+        };
+        checkAudio(test.playback, key + "playback.");
+        if (path == "Mixer") checkAudio(test.startup, key + "startup.");
+        ok &= limits.passed;
+        if (failure.isNotEmpty()) throw std::runtime_error(failure.toStdString());
     };
     auto *messages = juce::MessageManager::getInstance();
     mix.done = [&] {
@@ -966,14 +1042,28 @@ int runSession(const File &root, int tracks, int seconds, StressTiming timing) {
             }),
             "Cannot dispatch mixer open");
     messages->runDispatchLoop();
-    require(error.isEmpty(), error);
-    mix.workbenchActions();
+    if (error.isEmpty()) {
+        try { mix.workbenchActions(); }
+        catch (const std::exception &e) { error = e.what(); }
+    }
     auto rss = peakBytes();
     resources.sampleDisk();
-    std::cout << "session peak_rss_bytes=" << rss << " max_fds=" << resources.maximum.load()
+    std::cout << "session peak_rss_bytes=" << rss << resources.counts()
               << " source_bytes=" << sourceBytes << " peak_cache_temp_bytes=" << resources.peakCache.load() << std::endl;
-    return ok && rss && rss <= 2'000'000'000 && !resources.sampleError && resources.maximum <= 200 &&
-                   resources.peakCache <= 2 * sourceBytes ? 0 : 1;
+    Limits limits;
+    limits.minimum("session.peak_rss_bytes", rss, 1);
+    limits.maximum("session.peak_rss_bytes", rss, 2'000'000'000);
+    limits.maximum("session.resource_sampling_errors", resources.sampleError.load(), 0);
+#if JUCE_WINDOWS
+    limits.minimum("session.initial_process_handles", resources.initial, 1);
+    limits.minimum("session.max_process_handles", resources.maximum.load(), 1);
+    limits.maximum("session.additional_process_handles", resources.maximum.load() - resources.initial, 200);
+#else
+    limits.maximum("session.max_fds", resources.maximum.load(), 200);
+#endif
+    limits.maximum("session.peak_cache_temp_bytes", resources.peakCache.load(), 2 * sourceBytes);
+    require(error.isEmpty(), error);
+    return ok && limits.passed && mix.limits.passed ? 0 : 1;
 }
 int runStress(int tracks, int seconds, StressTiming timing) {
     juce::TemporaryFile scratch(File::getSpecialLocation(File::tempDirectory).getChildFile("qianzou-stress"));

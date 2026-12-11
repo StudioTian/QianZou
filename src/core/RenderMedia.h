@@ -1,6 +1,7 @@
 #pragma once
 #include "HunYinQi.h"
 namespace qianzou {
+var clipListData(const std::vector<Clip> &);
 struct DrumHit {
     int64_t frame;
     int velocity;

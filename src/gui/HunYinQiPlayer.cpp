@@ -170,7 +170,7 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
         double norm = audio.size() == 1 ? 1. : std::max(r.l, r.r);
         int column = r.index < split ? r.index : r.index - split;
         bool meterStrip = meters && column >= firstColumn && column < endColumn;
-        if (!g && !selected && !meterStrip) continue;
+        if (!meterStrip && ((!g && !selected) || (native && scene.controls.after && stem.silentAfter))) continue;
         for (size_t c = 0; c < audio.size(); ++c) {
             auto &lane = audio[c];
             if (lane.size() < block->frames) continue;
@@ -236,6 +236,7 @@ void HunYinQiPlayer::audioDeviceIOCallbackWithContext(const float *const *, int,
                                                       int channels, int samples,
                                                       const juce::AudioIODeviceCallbackContext &) {
     if (samples <= 0) return;
+    juce::ScopedNoDenormals noDenormals;
     std::array<float *, 2> stereo{};
     int used = 0;
     for (int i = 0; i < channels; ++i) {

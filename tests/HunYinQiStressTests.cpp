@@ -464,6 +464,41 @@ class SnapshotCapture {
         require(reading && dry, "the slow read interrupted playback of resident audio");
         require(retiring && refreshed, "retiring a resident page interrupted the audio callback");
     }
+    static void startupWithoutReader(TinySession &s) {
+        constexpr int rate = 48000, page = 3584;
+        HunYinQiDesk desk(s.review, {});
+        auto id = desk.channels.front().id;
+        auto sec = std::make_shared<HunYinQiSection>();
+        sec->rate = rate;
+        sec->ready = 4 * rate;
+        sec->stretch = {0., 4.};
+        std::promise<void> resume;
+        auto owner = std::this_thread::get_id();
+        auto read = [owner, id, gate = resume.get_future().share()](size_t, size_t n) {
+            if (std::this_thread::get_id() != owner) gate.wait();
+            auto b = std::make_shared<HunYinQiBlock>();
+            b->rate = rate;
+            b->frames = n;
+            b->stems.push_back({id, Audio(1, std::vector<double>(n, .25)), {}, {}});
+            return b;
+        };
+        sec->pages = MixerPages::stream(page, sec->ready, read, {}, 2 * rate);
+        sec->blocks = {sec->pages->firstBlock()};
+        auto player = std::make_unique<HunYinQiPlayer>();
+        player->prepareToPlay(512, rate);
+        player->update(sec, desk, -3., {});
+        player->running = true;
+        sec->pages->refresh();
+        juce::AudioBuffer<float> bus(2, 512);
+        bool continuous = true;
+        for (int at = 0; at < 2 * rate; at += 512) {
+            auto n = std::min(512, 2 * rate - at);
+            player->getNextAudioBlock({&bus, 0, n});
+            continuous &= std::llround(player->position() * rate) == at + n && bus.getMagnitude(0, n) > 0;
+        }
+        resume.set_value();
+        require(continuous, "startup lost audio while the page reader was blocked");
+    }
     static void readAheadDuringRefresh() {
         struct SlowRead {
             std::promise<void> reading, resume;
@@ -652,6 +687,29 @@ int mixerStressChecks(const File &root, String only) {
                     !ci.within(1.1, .8, 1. / 1.5, 3.) && !ci.within(4., .1, 1. / 1.5, 3.),
                 "audio callback CPU overruns or prolonged stalls escaped the timing gate");
     });
+    run("callback deadlines", [] {
+        auto failures = [](const CallbackTiming &blocks, bool shared) {
+            StringArray result;
+            blocks.check(StressTiming{shared}, [&](const char *name, double value, double limit) {
+                if (value > limit) result.add(name);
+            });
+            return result;
+        };
+        CallbackTiming blocks;
+        for (int i = 0; i < 32; ++i) blocks.record({1., 1., 10.}, 0.);
+        blocks.record({9., 9., 10.}, 0.);
+        require(failures(blocks, true).isEmpty() && failures(blocks, false).contains("worst_wall_ratio"),
+                "local callback headroom or shared-runner isolated spike rule changed");
+        for (int i = 0; i < 16; ++i) blocks.record({9., 9., 10.}, 0.);
+        require(failures(blocks, true).contains("worst_16_block_cpu_ratio"), "sustained CPU load escaped the CI gate");
+        blocks.record({31., 11., 10.}, 0.);
+        auto report = failures(blocks, true);
+        require(report.contains("worst_wall_ratio") && report.contains("worst_cpu_ratio") &&
+                    report.contains("worst_16_block_cpu_ratio"), "callback diagnostics lost a failed threshold");
+        CallbackTiming coarse;
+        for (int i = 0; i < 32; ++i) coarse.record({i == 0 ? 13. : 1., i % 16 == 0 ? 15.625 : 0., 10.}, 15.625);
+        require(failures(coarse, true).isEmpty(), "one Windows accounting tick was charged to a single callback");
+    });
     run("effect tail storage", [&] {
         auto chain = xiaoGuoQiChuanJieDefaults();
         put(chain, "enabled", true);
@@ -718,6 +776,21 @@ int mixerStressChecks(const File &root, String only) {
         size_t complete = 0;
         prepareCuHunSection(s.session.source, manifest, [&](auto sec) { complete = sec->ready; }, {}, {});
         require(complete == 8192, "incomplete rendered section");
+    });
+    run("single rendered clip", [&] {
+        auto canonical = clipListData({{0., .5, .005, .01}});
+        require(canonical.size() == 1 && canonical[0].size() == 4, "single exported clip lost its row");
+        for (const char *shape : {"[0,0.5,0.005,0.01]", "[[0,0.5,0.005,0.01]]"}) {
+            auto manifest = juce::JSON::parse(String(R"({"rate":16000,"lengthSamples":8192,"outputs":[{"original":"Lane 0.wav","path":"Lane 0.wav","stripped":true,"clips":)") + shape + "}]}");
+            bool heard = false;
+            prepareCuHunSection(s.session.source, manifest, [&](auto part) {
+                auto &clips = part->clipsFor("Lane 0.wav");
+                auto &audio = part->blocks.front()->stems.front().after.front();
+                heard = clips.size() == 1 && clips.front().end == .5 && clips.front().fadeIn == .005 &&
+                        clips.front().fadeOut == .01 && audio[1600] != 0 && audio.back() == 0;
+            }, {}, {});
+            require(heard, "rendered single-clip manifest changed its playback or fades");
+        }
     });
     run("malformed rendered clip", [&] {
         auto manifest = object(), row = object();
@@ -947,6 +1020,7 @@ int mixerStressChecks(const File &root, String only) {
     run("publication lock", [&] { SnapshotCapture::publicationLock(s, style); });
     run("superseded publication", [] { SnapshotCapture::supersededPublication(); });
     run("partial publications", [&] { SnapshotCapture::partialPublications(s, style); });
+    run("startup without reader", [&] { SnapshotCapture::startupWithoutReader(s); });
     run("read-ahead during refresh", [] { SnapshotCapture::readAheadDuringRefresh(); });
 #if JUCE_MAC || JUCE_LINUX
     run("idle playback pages", [] { SnapshotCapture::playbackPageResidency(); });
