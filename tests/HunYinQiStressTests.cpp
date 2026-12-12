@@ -26,7 +26,8 @@ thread_local SampleBuffers *sampleBuffers = nullptr;
 void *testAllocate(std::size_t size) {
     if (callbackAllocations) ++*callbackAllocations;
     if (auto *p = std::malloc(std::max<size_t>(1, size))) {
-        if (sampleBuffers && size == sampleBuffers->bytes) {
+        // MSVC adds alignment padding to large allocations on x86 and x64.
+        if (sampleBuffers && size >= sampleBuffers->bytes && size <= sampleBuffers->bytes + 64) {
             auto &b = *sampleBuffers;
             if (b.count == b.live.size()) { std::free(p); throw std::bad_alloc{}; }
             b.live[b.count++] = p;

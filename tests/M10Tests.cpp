@@ -70,23 +70,29 @@ int m10Tests(const File &root) {
     auto joined = prepareAudio(drum.session, pair, fixture::CloseDrums::rate, prefs).audio;
     check(joined.size() == 2 && joined[0] == joined[1],
           "both microphones follow their Bleed reduction plan before stereo join");
-    auto multiple = pair;
-    multiple.plan = right.clone();
-    auto controls = value(multiple.plan["quLouYin"]);
-    auto guide = controls["references"][0].clone();
-    put(guide, "spill", double(guide["spill"]) / std::sqrt(8.));
-    juce::Array<var> guides;
-    guides.insertMultiple(0, guide, 8);
-    put(controls, "references", guides);
-    Audio reduced;
-    auto live = peakLiveSampleBuffers(drum.snare.front().size(), [&] {
-        reduced = prepareAudio(drum.session, multiple, fixture::CloseDrums::rate, prefs).audio;
-    });
-    check(live > 0 && live < 8, "multi-guide processing retained eight full-length sample buffers");
-    double guideError = 0;
-    for (size_t i = 0; i < joined[0].size(); ++i)
-        guideError = std::max(guideError, std::abs(joined[0][i] - reduced.at(0).at(i)));
-    check(guideError < 1.e-10, "multiple spill guides preserve summed spectral power");
+    auto peakForGuides = [&](int count) {
+        auto multiple = pair;
+        multiple.plan = right.clone();
+        auto controls = value(multiple.plan["quLouYin"]);
+        auto guide = controls["references"][0].clone();
+        put(guide, "spill", double(guide["spill"]) / std::sqrt(count));
+        juce::Array<var> guides;
+        guides.insertMultiple(0, guide, count);
+        put(controls, "references", guides);
+        Audio reduced;
+        auto live = peakLiveSampleBuffers(drum.snare.front().size(), [&] {
+            reduced = prepareAudio(drum.session, multiple, fixture::CloseDrums::rate, prefs).audio;
+        });
+        double guideError = 0;
+        for (size_t i = 0; i < joined[0].size(); ++i)
+            guideError = std::max(guideError, std::abs(joined[0][i] - reduced.at(0).at(i)));
+        check(guideError < 1.e-10, "multiple spill guides preserve summed spectral power");
+        return live;
+    };
+    auto peak2 = peakForGuides(2);
+    auto peak8 = peakForGuides(8);
+    check(peak2 > 0 && peak8 == peak2,
+          "multi-guide storage grew with guide count: 2 guides=" + String(peak2) + ", 8 guides=" + String(peak8));
     auto copyState = drum.state.clone();
     auto copyId = addCopy(copyState, r, kick, false, false);
     auto options = copyState["sessionOptions"];
