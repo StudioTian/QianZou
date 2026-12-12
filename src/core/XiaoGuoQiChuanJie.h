@@ -10,7 +10,7 @@ double xiaoGuoQiChuanJieInputTrim(const Audio &, const var &);
 var kuanDuDefaults(bool on);
 String xiaoGuoQiChuanJieSignature(const var &chain);
 var pluginCatalogue(const Settings &);
-var scanVst(const File &bundle, const Settings &, bool retry = false);
+var scanVst(const File &bundle, const Settings &, bool retry = false, const char *helper = "qianzou_pluginscan");
 std::vector<File> vstBundles(const var &folders);
 class XiaoGuoQiChuanJieHost {
   public:

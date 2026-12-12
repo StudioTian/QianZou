@@ -2,6 +2,7 @@
 #include "ReviewModel.h"
 #include "core/Locale.h"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <span>
 
 namespace qianzou::ui {
 using juce::Colour;
@@ -17,6 +18,7 @@ inline constexpr auto monoFace = "Menlo";
 inline constexpr auto monoFace = "DejaVu Sans Mono";
 #endif
 juce::Font font(float height, bool bold = false, bool numeric = false);
+juce::Typeface::Ptr resolveChineseFace(bool bold, std::span<const char* const> candidates = {});
 inline void caption(Graphics &g, String text, Rectangle<int> box, Colour colour, float size = 13, bool bold = false,
                     int justification = Justification::centredLeft, bool numeric = false, bool verbatim = false) {
     g.setColour(colour);

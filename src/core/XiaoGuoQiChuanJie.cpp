@@ -131,7 +131,7 @@ var pluginCatalogue(const Settings &s) {
     auto v = juce::JSON::parse(catalogueFile(s));
     return v.isObject() ? v : object();
 }
-var scanVst(const File &f, const Settings &s, bool retry) {
+var scanVst(const File &f, const Settings &s, bool retry, const char *helper) {
     if (!f.getFileName().endsWithIgnoreCase(".vst3") || !f.exists())
         throw std::runtime_error("Select an existing VST3 bundle");
     auto key = f.getFullPathName();
@@ -146,7 +146,7 @@ var scanVst(const File &f, const Settings &s, bool retry) {
     put(record, "mtime", stamp);
     put(record, "bytes", file.getSize());
     try {
-        Link probe("qianzou_pluginscan");
+        Link probe(helper);
         try {
             auto entries = probe.request(wire::scan, key, 18000);
             put(record, "entries", entries);

@@ -50,16 +50,19 @@ juce::Typeface::Ptr namedChineseFace(const String& family, int weight) {
 #endif
 }
 
-juce::Typeface::Ptr resolveChineseFace(bool bold) {
+} // namespace
+
+juce::Typeface::Ptr resolveChineseFace(bool bold, std::span<const char* const> candidates) {
 #if JUCE_WINDOWS
-    constexpr const char* candidates[] = {"Microsoft JhengHei UI", "Microsoft JhengHei"};
+    static constexpr const char* families[] = {"Microsoft JhengHei UI", "Microsoft JhengHei"};
 #elif JUCE_MAC
-    constexpr const char* candidates[] = {"PingFang TC", ".PingFang TC", "Heiti TC", "Apple LiSung",
+    static constexpr const char* families[] = {"PingFang TC", ".PingFang TC", "Heiti TC", "Apple LiSung",
                                            "LiSong Pro", "Songti TC", "Hiragino Sans", "Arial Unicode MS"};
 #else
-    constexpr const char* candidates[] = {"Noto Sans CJK TC", "Noto Sans TC", "Noto Sans CJK JP",
+    static constexpr const char* families[] = {"Noto Sans CJK TC", "Noto Sans TC", "Noto Sans CJK JP",
         "Noto Sans CJK SC", "Source Han Sans TW", "WenQuanYi Zen Hei", "Droid Sans Fallback"};
 #endif
+    if (candidates.empty()) candidates = families;
     auto weight = bold ? juce::Font::bold : juce::Font::plain;
     auto systemFallback = [weight]() -> juce::Typeface::Ptr {
         auto base = juce::Font::getDefaultTypefaceForFont(juce::Font(juce::FontOptions(14.f, weight)));
@@ -79,6 +82,7 @@ juce::Typeface::Ptr resolveChineseFace(bool bold) {
     return *fallback;
 }
 
+namespace {
 juce::Typeface::Ptr chineseFace(bool bold) {
     if (bold) {
         static const auto face = resolveChineseFace(true);

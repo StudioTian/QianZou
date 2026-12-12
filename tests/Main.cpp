@@ -10,6 +10,7 @@
 #include "gui/ReviewModel.h"
 #include "gui/ConsoleApp.h"
 #include "TestDiagnostics.h"
+#include "../tools/SnapshotSession.h"
 #include <barrier>
 #include <clocale>
 #include <csignal>
@@ -30,6 +31,19 @@ void require(bool ok, String msg) {
 }
 void near(double got, double want, double tol, String what) {
     require(std::abs(got - want) <= tol, what + ": got " + String(got, 4) + ", expected " + String(want, 4));
+}
+void snapshotTests() {
+    auto stage = fixture::snapshotProgress(0, {0, 0}, {1, 0}, 90000);
+    require(stage == 90000, "Snapshot stage progress must reset the deadline");
+    auto editor = fixture::snapshotProgress(*stage, {1, 0}, {1, 1}, 180000);
+    require(editor == 180000, "Snapshot editor progress must reset the deadline");
+    require(fixture::snapshotProgress(*editor, {1, 1}, {1, 1}, 299999) == editor &&
+                !fixture::snapshotProgress(*editor, {1, 1}, {1, 1}, 300000),
+            "Snapshot must time out after exactly 120 seconds without progress");
+#if !JUCE_WINDOWS
+    require(fixture::snapshotOutputPath("/tmp/\xe8\x81\xb2\xe8\xbb\x8c/\xc3\xa9") == "/tmp/聲軌/é"_js,
+            "Snapshot output argument lost its UTF-8 path");
+#endif
 }
 File writeWav(const File &root, String name, int nc, double seconds, std::function<double(int, int)> signal,
               int rate = 48000, bool sixteen = false) {
@@ -599,6 +613,9 @@ int finishTests(const File &);
 int dengHuaQiTests(const File &);
 int soundTests(const File&);
 int localeLayoutTests(const File&);
+#if JUCE_LINUX
+void collectionFontTest(const File&);
+#endif
 int xiaoGuoQiChuanJieTests(const File&);
 int m10Tests(const File&);
 namespace qianzou::ui { int mixerStressChecks(const File &, String); }
@@ -618,6 +635,15 @@ int main(int argc,char **argv) {
         return 1;
     }
     try {
+#if JUCE_LINUX
+        if (argc == 3 && std::string_view(argv[1]) == "--font-collection") {
+            collectionFontTest(File(String::fromUTF8(argv[2])));
+            std::cout << "collection face selected\n";
+            return 0;
+        }
+#endif
+        testDiagnostics::begin("snapshot arguments and progress");
+        snapshotTests();
         testDiagnostics::begin("classifier locale");
         classifierLocaleTests();
         testDiagnostics::begin("fixture setup");

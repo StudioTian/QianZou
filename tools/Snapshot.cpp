@@ -105,14 +105,12 @@ class SnapshotCapture final : private juce::Timer {
 
     void timerCallback() override {
         try {
-            auto previousStage = stage;
-            auto previousPage = pageIndex;
+            auto position = [&] { return std::pair{static_cast<int>(stage), pageIndex}; };
+            auto previous = position();
             advance();
-            auto now = juce::Time::getMillisecondCounterHiRes();
-            if (stage != previousStage || pageIndex != previousPage)
-                lastProgress = now;
-            require(now - lastProgress < 120000, "Snapshot stalled in stage " + String(static_cast<int>(stage)) +
-                                                 ", editor " + String(pageIndex));
+            auto progress = fixture::snapshotProgress(lastProgress, previous, position(), juce::Time::getMillisecondCounterHiRes());
+            require(progress.has_value(), "Snapshot stalled in stage " + String(static_cast<int>(stage)) + ", editor " + String(pageIndex));
+            lastProgress = *progress;
             if (stage != Stage::done)
                 return;
         } catch (const std::exception &e) {
@@ -642,7 +640,7 @@ int main(int argc, char *argv[]) {
 #if JUCE_WINDOWS
         return qianzou::ui::run(juce::String(argv[1]));
 #else
-        return qianzou::ui::run(juce::String::fromUTF8(argv[1]));
+        return qianzou::ui::run(qianzou::fixture::snapshotOutputPath(argv[1]));
 #endif
     } catch (const std::exception &e) {
         std::cerr << "Snapshot failed: " << e.what() << '\n';

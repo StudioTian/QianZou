@@ -1,11 +1,88 @@
 #include "gui/Workbench.h"
+#include "../tools/SnapshotSession.h"
 #include <algorithm>
 #include <array>
 #include <iostream>
 #include <stdexcept>
+#if JUCE_MAC
+#include <CoreText/CoreText.h>
+#endif
 
 using namespace qianzou;
 using namespace qianzou::ui;
+
+namespace {
+File fontFixtures() { return File(QIANZOU_SOURCE_DIR).getSiblingFile("tests").getChildFile("fonts"); }
+
+juce::Typeface::Ptr loadFace(const File& file) {
+    juce::MemoryBlock data;
+    fixture::require(file.loadFileAsData(data), "Cannot read fixture " + file.getFileName());
+    auto face = juce::Typeface::createSystemTypefaceFor(data.getData(), data.getSize());
+    fixture::require(face != nullptr, "Cannot register fixture " + file.getFileName());
+    return face;
+}
+
+void drawableFontTest() {
+    auto fonts = fontFixtures();
+    auto identical = loadFace(fonts.getChildFile("identical.ttf"));
+    auto voice = identical->getNominalGlyphForCodepoint(U'聲').value_or(0);
+    auto track = identical->getNominalGlyphForCodepoint(U'軌').value_or(0);
+    juce::Path a, b;
+    identical->getOutlineForGlyph(int(voice), a);
+    identical->getOutlineForGlyph(int(track), b);
+    fixture::require(voice && track && voice != track && !a.isEmpty() && a == b,
+                     "Fixture requires distinct glyph IDs with identical outlines");
+#if JUCE_WINDOWS
+    // DirectWrite looks up the family's styles within a single font collection.
+    auto drawable = loadFace(fonts.getChildFile("collection/faces.ttc"));
+#else
+    auto regular = loadFace(fonts.getChildFile("regular.ttf"));
+    auto bold = loadFace(fonts.getChildFile("bold.ttf"));
+#endif
+    constexpr const char* candidates[] = {"QZ Identical", "QZ Drawable"};
+    for (bool heavy : {false, true}) {
+        auto face = resolveChineseFace(heavy, candidates);
+        fixture::require(face && face->getName() == "QZ Drawable" && face->getStyle() == (heavy ? "Bold" : "Regular"),
+                         "Expected drawable CJK " + String(heavy ? "Bold" : "Regular") + ", got " +
+                             (face ? face->getName() + " " + face->getStyle() : "<none>"));
+    }
+}
+} // namespace
+
+void collectionFontTest(const File& scratch) {
+    auto dir = fontFixtures().getChildFile("collection");
+#if JUCE_LINUX
+    juce::XmlElement config("fontconfig");
+    config.createNewChildElement("dir")->addTextElement(dir.getFullPathName());
+    config.createNewChildElement("cachedir")->addTextElement(scratch.getChildFile("fc-cache").getFullPathName());
+    auto file = scratch.getChildFile("fonts.conf");
+    fixture::require(config.writeTo(file) && setenv("FONTCONFIG_FILE", file.getFullPathName().toRawUTF8(), 1) == 0 &&
+                         setenv("JUCE_FONT_PATH", dir.getFullPathName().toRawUTF8(), 1) == 0,
+                     "Cannot isolate Fontconfig fixtures");
+    juce::ScopedJuceInitialiser_GUI juce;
+    fixture::require(juce::Font::findAllTypefaceNames() == StringArray{"QZ Latin Sans"},
+                     "JUCE should see only the standalone Latin face before Fontconfig fallback");
+#else
+    auto latin = loadFace(dir.getChildFile("latin.ttf"));
+#if JUCE_MAC
+    auto path = dir.getChildFile("faces.ttc").getFullPathName();
+    auto url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8*>(path.toRawUTF8()),
+                                                       path.getNumBytesAsUTF8(), false);
+    juce::ScopeGuard releaseUrl{[&] { CFRelease(url); }};
+    fixture::require(CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, nullptr),
+                     "Cannot register CJK collection");
+    juce::ScopeGuard unregister{[&] { CTFontManagerUnregisterFontsForURL(url, kCTFontManagerScopeProcess, nullptr); }};
+#else
+    auto collection = loadFace(dir.getChildFile("faces.ttc"));
+#endif
+#endif
+    constexpr const char* candidates[] = {"QZ Latin Sans", "QZ Drawable"};
+    auto face = resolveChineseFace(false, candidates);
+    fixture::require(face && face->getName() == "QZ Drawable",
+                     "Expected the CJK face inside the collection, got " + (face ? face->getName() : String("<none>")));
+    for (auto c : traditionalChineseCharacters())
+        fixture::require(face->getNominalGlyphForCodepoint(c).value_or(0) != 0, "Collection face misses a catalogue glyph");
+}
 
 int localeLayoutTests(const File& fixture) {
     juce::ScopedJuceInitialiser_GUI juce;
@@ -14,6 +91,18 @@ int localeLayoutTests(const File& fixture) {
         if (!ok) throw std::runtime_error((activeLanguage() + " toolbar: " + message).toStdString());
         ++checks;
     };
+#if JUCE_LINUX
+    // Fontconfig and JUCE cache their font lists on first use.
+    juce::ChildProcess child;
+    expect(child.start(StringArray{File::getSpecialLocation(File::currentExecutableFile).getFullPathName(),
+                                   "--font-collection", fixture.getFullPathName()}), "start isolated font resolver");
+    auto output = child.readAllProcessOutput();
+    expect(child.waitForProcessToFinish(-1) && child.getExitCode() == 0 && output.contains("collection face selected"),
+           "collection fallback: " + output);
+#else
+    collectionFontTest(fixture);
+#endif
+    drawableFontTest();
     auto fits = [&](const String& text, const juce::Font& face, Rectangle<int> area) {
         int width = juce::GlyphArrangement::getStringWidthInt(face, text);
         expect(text.isNotEmpty() && width <= area.getWidth(),
@@ -42,7 +131,7 @@ int localeLayoutTests(const File& fixture) {
                                              locale=="es" ? feature.spanish : feature.chinese);
             expect(displayText(feature.english)==expected, String("feature name: ") + feature.english);
         }
-        Style style;
+        qianzou::ui::Style style;
         style.apply("Ink"_js);
         if (locale == "zh-Hant") {
             for (bool bold : {false, true}) {
@@ -138,7 +227,7 @@ int localeLayoutTests(const File& fixture) {
                     auto text = displayText(key);
                     expect(locale != "es" || text == text.toUpperCase(), "transport casing: " + text);
                     fits(text, style.getTextButtonFont(*button, button->getHeight()),
-                         button->getLocalBounds().reduced(Style::textButtonInset, 0));
+                         button->getLocalBounds().reduced(qianzou::ui::Style::textButtonInset, 0));
                     ++transports;
                 }
             }

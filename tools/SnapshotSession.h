@@ -1,13 +1,26 @@
 #pragma once
 #include "core/Core.h"
 #include <numbers>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace qianzou::fixture {
 inline void require(bool ok, const String &message) {
     if (!ok) throw std::runtime_error(message.toStdString());
 }
+
+inline std::optional<double> snapshotProgress(double lastProgress, std::pair<int, int> previous,
+                                              std::pair<int, int> current, double now) {
+    if (previous != current) return now;
+    if (now - lastProgress < 120000) return lastProgress;
+    return {};
+}
+
+#if !JUCE_WINDOWS
+inline String snapshotOutputPath(const char *arg) { return String::fromUTF8(arg); }
+#endif
 
 enum class Voice { drum, snare, cymbal, tone, clipped };
 struct Stem {
