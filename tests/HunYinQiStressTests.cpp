@@ -853,15 +853,17 @@ int mixerStressChecks(const File &root, String only) {
         put(manifest, "lengthSamples", 8192);
         put(row, "original", s.session.tracks[0]);
         put(row, "path", s.session.tracks[0]);
-        put(row, "clips", juce::Array<var>{false});
         put(manifest, "outputs", juce::Array<var>{row});
-        bool rejected = false;
-        try {
-            prepareCuHunSection(s.session.source, manifest, {}, {}, {});
-        } catch (const std::exception &e) {
-            rejected = String(e.what()).contains("clip");
+        for (const char *shape : {"[false]", "[[0,0.5,false,0.01]]", "false"}) {
+            put(row, "clips", juce::JSON::fromString(shape));
+            bool rejected = false;
+            try {
+                prepareCuHunSection(s.session.source, manifest, {}, {}, {});
+            } catch (const std::exception &e) {
+                rejected = String(e.what()).startsWith("Invalid rendered clip");
+            }
+            require(rejected, String("missing invalid rendered clip diagnostic for ") + shape);
         }
-        require(rejected, "invalid rendered clip did not produce a diagnostic");
     });
     run("overview descriptors", [&] {
         LowerFileLimit limit;
@@ -1062,6 +1064,37 @@ int mixerStressChecks(const File &root, String only) {
         HunYinQiDesk desk(s.review, {});
         prepareSection(s.session, s.review, desk, prefs, 16000, {0, .512});
         require(!old.exists() && !stale.exists(), "obsolete cache outlived the session budget");
+    });
+    run("cache eviction order", [&] {
+        auto prefs = s.prefs;
+        prefs.cache = root.getChildFile("eviction-order");
+        auto dir = prefs.cache.getChildFile("hunYinQi");
+        auto now = juce::Time::getCurrentTime();
+        auto makeIdle = [&](String digit, int days) {
+            auto file = dir.getChildFile(String::repeatedString(digit, 64) + ".pcm");
+            auto stream = file.createOutputStream();
+            require(stream && stream->writeRepeatedByte(0, 512 << 10), "write idle spool");
+            stream.reset();
+            require(file.withFileExtension("json").replaceWithText("{}") &&
+                        file.setLastModificationTime(now - juce::RelativeTime::days(days)), "date idle spool");
+            return file;
+        };
+        HunYinQiDesk desk(s.review, {});
+        desk.channels.resize(1);
+        File leased, oldestIdle, newestIdle;
+        prepareSection(s.session, s.review, desk, prefs, 16000, {0, .512}, [&](auto) {
+            auto spools = dir.findChildFiles(File::findFiles, false, "*.pcm");
+            require(spools.size() == 1, "expected one processed spool");
+            leased = spools[0];
+            require(leased.setLastModificationTime(now - juce::RelativeTime::days(3)), "date leased spool");
+            // The idle pair fills the 1 MiB budget before counting the live spool.
+            newestIdle = makeIdle("a", 1);
+            oldestIdle = makeIdle("f", 2);
+        });
+        require(leased.existsAsFile() && leased.withFileExtension("json").existsAsFile(), "evicted leased spool");
+        require(!oldestIdle.exists() && !oldestIdle.withFileExtension("json").exists(), "kept oldest idle spool");
+        require(newestIdle.existsAsFile() && newestIdle.withFileExtension("json").existsAsFile(),
+                "evicted newer idle spool");
     });
     run("coalesced replans", [&] { SnapshotCapture::coalescing(s, style); });
     run("scene scaling", [&] { SnapshotCapture::scaling(s); });

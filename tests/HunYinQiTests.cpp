@@ -169,6 +169,9 @@ int hunYinQiTests(const File &root) {
         test(panGains(-1, law) == std::pair{1., 0.} && panGains(1, law) == std::pair{0., 1.}, "hard pans");
     }
     Review r;
+    auto sample = panSample({{1., 1.}, {.5}}, 1, 1., 1.);
+    test(sample.l == 0. && sample.r == 0., "short right lane must silence both outputs");
+    test(!HunYinQiDesk(r, {}).audible(0), "an empty desk has no audible channel at index zero");
     r.tracks = {channel("OH.wav", "Overheads"),
                 channel("Kick In.wav", "Kick"),
                 channel("Bass.wav", "Electric bass"),

@@ -66,10 +66,13 @@ void classifierLocaleTests() {
     bool nfd = classify("flu\u0302te.wav"_js).type == flute;
     bool accentedAlias = classify("Me\u0301lodie2.wav"_js, learned).type == findType("Cello");
     bool ideographs = classify("笛子2.wav"_js, learned).type == flute;
+    const auto ideograph = "\U00020000"_js;
+    auto numberedIdeograph = tokens(ideograph + "2.wav");
     bool separated = classify("Kick🥁.wav"_js).type == findType("Kick");
     require(std::setlocale(LC_ALL, previous.c_str()) != nullptr, "Restore process locale");
     require(nfc && nfd, "Uppercase NFC and decomposed flute in the C locale");
     require(accentedAlias && ideographs, "Unicode learned aliases in the C locale");
+    require(numberedIdeograph == StringArray{ideograph, "2"}, "Tokenise supplementary ideograph and digit");
     require(separated, "A pictograph following a track name is a word boundary");
 }
 void diagnosticsTests() {
@@ -251,6 +254,14 @@ void analysisTests(const File &root) {
             "Column visibility and closed summary survive reload");
     require(restored.library == s.library && restored.theme == "Cream" && restored.aliases == s.aliases,
             "Settings round trip");
+    auto learned = Settings::load(root.getChildFile("alias-profile"));
+    learned.aliases["mélodie"_js] = "Cello";
+    require(learned.save(), "Save composed alias");
+    learned = Settings::load(learned.home);
+    learned.aliases["me\u0301lodie"_js] = "Violin";
+    require(learned.save(), "Save decomposed alias");
+    require(Settings::load(learned.home).aliases == Aliases{{"melodie", "Violin"}},
+            "Reload one canonical alias with the last learned target");
     auto config = s.home.getChildFile("settings.yaml");
     require(config.appendText("\nrender:\n  target_sample_rate: 96000\n") && s.save() &&
                 config.loadFileAsString().contains("  target_sample_rate: 96000"),
@@ -379,6 +390,10 @@ void analysisTests(const File &root) {
     require(comp.size() == 1 && comp[0].error.isEmpty() && comp[0].tracks.size() == 1, "Accept Comp/Lead.wav");
     auto com1 = scanZip("device-name", "COM1.wav");
     require(com1.size() == 1 && com1[0].error.isNotEmpty(), "Reject COM1.wav");
+    auto lptx = scanZip("lpt-folder", "LPTx/Lead.wav");
+    require(lptx.size() == 1 && lptx[0].error.isEmpty() && lptx[0].tracks.size() == 1, "Accept LPTx/Lead.wav");
+    auto lpt1 = scanZip("lpt-device", "LPT1.wav");
+    require(lpt1.size() == 1 && lpt1[0].error.isNotEmpty(), "Reject LPT1.wav");
     auto sessions = scanLibrary(s.library, s);
     require(sessions.size() == 3, "Library folder and archives");
     auto find = [&](File f) -> Session {

@@ -39,6 +39,13 @@ int xiaoGuoQiChuanJieTests(const File &root) {
     };
     auto probe = scan("QianZouProbe");
     expect(probe["entries"].size() == 1, "isolated probe scan: " + probe["error"].toString());
+    auto catalogue = pluginCatalogue(settings);
+    probe.getDynamicObject()->removeProperty("entries");
+    put(probe, "error", "Plugin helper failed during startup");
+    put(catalogue, probe["path"].toString(), probe);
+    expect(saveJson(settings.home.getChildFile("plugins.json"), catalogue), "seed transient probe scan error");
+    probe = scan("QianZouProbe");
+    expect(probe["entries"].size() == 1, "rescan probe after a transient scan error");
     auto silent = scan("QianZouSilent");
     expect(silent["entries"].size() == 1, "isolated silent scan: " + silent["error"].toString());
     auto fault = scan("QianZouScanFault");
