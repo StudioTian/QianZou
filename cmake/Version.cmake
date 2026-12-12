@@ -1,4 +1,4 @@
-set(QIANZOU_PRERELEASE "alpha.2" CACHE STRING "Release channel and iteration, or empty for a stable build")
+set(QIANZOU_PRERELEASE "alpha.3" CACHE STRING "Release channel and iteration, or empty for a stable build")
 if(CMAKE_SCRIPT_MODE_FILE)
     file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../CMakeLists.txt" declaration REGEX "^project\\(QianZou VERSION ")
     if(NOT declaration MATCHES "VERSION ([0-9]+\\.[0-9]+\\.[0-9]+) ")
