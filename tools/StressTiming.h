@@ -1,9 +1,31 @@
 #pragma once
+#include <juce_core/juce_core.h>
+#include <iostream>
 #include <algorithm>
 #include <array>
 #include <cstddef>
 
 namespace qianzou {
+struct Limits {
+    std::ostream &out = std::cerr;
+    bool passed = true;
+    void maximum(const juce::String &name, double actual, double limit) {
+        if (actual <= limit) return;
+        out << "FAIL " << name << "=" << actual << " limit<=" << limit << std::endl;
+        passed = false;
+    }
+    void positive(const juce::String &name, double actual) {
+        if (actual > 0) return;
+        out << "FAIL " << name << "=" << actual << " limit>0" << std::endl;
+        passed = false;
+    }
+    void minimum(const juce::String &name, double actual, double limit) {
+        if (actual >= limit) return;
+        out << "FAIL " << name << "=" << actual << " limit>=" << limit << std::endl;
+        passed = false;
+    }
+};
+
 struct StressTiming {
     bool sharedRunner = false;
     bool within(double wall, double cpu, double limit, double wallBackstop) const {

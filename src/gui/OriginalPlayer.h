@@ -11,7 +11,9 @@ inline double auditionBlend(double current,bool after,double rate) {
 // Device creation is deferred until the first audition.
 class OriginalPlayer final : private juce::AudioSource {
   public:
-    OriginalPlayer() { formats.registerBasicFormats(); }
+    using DeviceFactory = std::function<std::unique_ptr<juce::AudioDeviceManager>()>;
+    explicit OriginalPlayer(DeviceFactory factory = [] { return std::make_unique<juce::AudioDeviceManager>(); })
+        : makeDevices(std::move(factory)) { formats.registerBasicFormats(); }
     ~OriginalPlayer() override {
         stop();
         if (devices) devices->removeAudioCallback(&output);
@@ -75,7 +77,7 @@ class OriginalPlayer final : private juce::AudioSource {
         }
         if (!source)
             return juce::Result::fail("Select a readable track");
-        if (!devices) devices = std::make_unique<juce::AudioDeviceManager>();
+        if (!devices) devices = makeDevices();
         if (!devices->getCurrentAudioDevice()) {
             auto error = devices->initialiseWithDefaultDevices(0, 2);
             if (error.isNotEmpty())
@@ -164,6 +166,7 @@ class OriginalPlayer final : private juce::AudioSource {
     juce::TimeSliceThread readAhead{"Original audio read-ahead"};
     juce::AudioTransportSource transport;
     std::unique_ptr<juce::AudioFormatReaderSource> source;
+    DeviceFactory makeDevices;
     std::unique_ptr<juce::AudioDeviceManager> devices;
     juce::AudioSourcePlayer output;
     double anchor = 0;

@@ -1,6 +1,6 @@
 #include "HunYinQiPlayer.h"
 namespace qianzou::ui {
-HunYinQiPlayer::HunYinQiPlayer() = default;
+HunYinQiPlayer::HunYinQiPlayer(DeviceFactory factory) : makeDevices(std::move(factory)) {}
 HunYinQiPlayer::~HunYinQiPlayer() {
     stop();
     if (devices) devices->removeAudioCallback(this);
@@ -96,7 +96,7 @@ void HunYinQiPlayer::collectScenes() {
 juce::Result HunYinQiPlayer::play() {
     if (!next.load())
         return juce::Result::fail("Preparing the mixer");
-    if (!devices) devices = std::make_unique<juce::AudioDeviceManager>();
+    if (!devices) devices = makeDevices();
     if (!devices->getCurrentAudioDevice()) {
         auto error = devices->initialiseWithDefaultDevices(0, 2);
         if (error.isNotEmpty())
@@ -111,7 +111,8 @@ void HunYinQiPlayer::seek(double at) {
     clock = at;
     requested = at;
 }
-int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, int count, bool meters) {
+template <typename Counter>
+int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, int count, bool meters, Counter laneVisits) {
     auto &s = *scene.section;
     double at = (seconds - s.stretch.start) * s.rate;
     if (std::abs(at - std::round(at)) < 1.e-6) at = std::round(at);
@@ -172,6 +173,7 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
         bool meterStrip = meters && column >= firstColumn && column < endColumn;
         if (!meterStrip && ((!g && !selected) || (native && scene.controls.after && stem.silentAfter))) continue;
         for (size_t c = 0; c < audio.size(); ++c) {
+            if constexpr (!std::is_null_pointer_v<Counter>) ++*laneVisits;
             auto &lane = audio[c];
             if (lane.size() < block->frames) continue;
             double left = (c == 0 ? g * r.l / norm : 0.);
@@ -232,6 +234,7 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
     }
     return n;
 }
+template int HunYinQiPlayer::render(const Scene &, double, Frame *, int, bool, int *);
 void HunYinQiPlayer::audioDeviceIOCallbackWithContext(const float *const *, int, float *const *outputs,
                                                       int channels, int samples,
                                                       const juce::AudioIODeviceCallbackContext &) {

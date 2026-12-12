@@ -169,6 +169,21 @@ int hunYinQiTests(const File &root) {
         test(panGains(-1, law) == std::pair{1., 0.} && panGains(1, law) == std::pair{0., 1.}, "hard pans");
     }
     Review r;
+    auto linkedVisits = [&](int n) {
+        HunYinQiDesk desk({}, {});
+        desk.channels.resize(n);
+        for (int i = 0; i < n; ++i) {
+            desk.channels[i].id = String(i);
+            desk.channels[i].link = i + 1 < n ? String(i + 1) : String{};
+            desk.picked.insert(i);
+        }
+        size_t visits = 0;
+        auto changed = desk.moveFader(0, 1., false, &visits);
+        test(changed.size() == size_t(n) && visits > 0, "linked edit must reach every selected fader");
+        return visits;
+    };
+    auto small = linkedVisits(32);
+    test(linkedVisits(128) <= 4 * small + 3, "linked fader visits grew faster than the channel count");
     auto sample = panSample({{1., 1.}, {.5}}, 1, 1., 1.);
     test(sample.l == 0. && sample.r == 0., "short right lane must silence both outputs");
     test(!HunYinQiDesk(r, {}).audible(0), "an empty desk has no audible channel at index zero");

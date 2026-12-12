@@ -47,7 +47,7 @@ struct MixerPages::Data {
         auto start = index * pageFrames;
         return reader(start, std::min(pageFrames, frames - start));
     }
-    void prime(size_t startupFrames) {
+    void prime(size_t startupFrames, size_t startupBytes) {
         first = read(0);
         if (!first || !first->frames) throw std::runtime_error("Empty first mixer page");
         size_t bytes = 0;
@@ -60,7 +60,7 @@ struct MixerPages::Data {
             charge(stem.after);
         }
         size_t target = startupFrames ? 1 + (startupFrames - 1) / pageFrames : aheadPages;
-        auto ceiling = std::clamp<size_t>((576u << 20) / std::max<size_t>(1, bytes), aheadPages, maxPages);
+        auto ceiling = std::clamp<size_t>(startupBytes / std::max<size_t>(1, bytes), aheadPages, maxPages);
         auto size = std::min(count, std::clamp(target, aheadPages, ceiling));
         window = std::vector<std::atomic<Slot *>>(size);
         slots = std::vector<Slot>(size + 4);
@@ -235,17 +235,18 @@ class PageCleanup {
 };
 }
 std::shared_ptr<MixerPages> MixerPages::stream(size_t frames, size_t total, Reader reader, Offline offline,
-                                                size_t startupFrames) {
+                                                size_t startupFrames, size_t startupBytes) {
     static PageCleanup cleanup;
-    return {new MixerPages(frames, total, std::move(reader), std::move(offline), startupFrames), [](MixerPages *p) {
+    return {new MixerPages(frames, total, std::move(reader), std::move(offline), startupFrames, startupBytes), [](MixerPages *p) {
                 p->data->stopping = true;
                 cleanup.retire(std::unique_ptr<MixerPages>(p));
             }};
 }
-MixerPages::MixerPages(size_t frames, size_t total, Reader reader, Offline readers, size_t startupFrames)
-    : offline(std::move(readers)), pageFrames(frames), data(std::make_unique<Data>(std::move(reader), total, frames)) {
+MixerPages::MixerPages(size_t frames, size_t total, Reader reader, Offline readers, size_t startupFrames, size_t startupBytes)
+    : offline(std::move(readers)), pageFrames(frames), requestedStartupFrames(startupFrames),
+      data(std::make_unique<Data>(std::move(reader), total, frames)) {
     if (!data->count) throw std::runtime_error("Empty mixer stream");
-    data->prime(startupFrames);
+    data->prime(startupFrames, startupBytes);
     if (!data->ahead.startThread(juce::Thread::Priority::high) ||
         !data->refresh.startThread(juce::Thread::Priority::normal))
         throw std::runtime_error("Cannot start mixer page readers");

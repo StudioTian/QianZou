@@ -1,11 +1,13 @@
 #include "gui/Workbench.h"
 #include "TestDiagnostics.h"
 #include "core/RenderMedia.h"
+#include "core/HunYinQiReaders.h"
 #include "core/XiaoGuoQiChuanJie.h"
 #include "gui/HunYinQiPanel.h"
 #include "../tools/SnapshotSession.h"
 #include "../tools/StressTiming.h"
 #include <iostream>
+#include <sstream>
 #if JUCE_MAC || JUCE_LINUX
 #include <sys/mman.h>
 #endif
@@ -15,22 +17,55 @@
 
 namespace {
 thread_local unsigned *callbackAllocations = nullptr;
+struct SampleBuffers {
+    size_t bytes;
+    std::array<void *, 32> live{};
+    size_t count = 0, peak = 0;
+};
+thread_local SampleBuffers *sampleBuffers = nullptr;
 void *testAllocate(std::size_t size) {
     if (callbackAllocations) ++*callbackAllocations;
-    if (auto *p = std::malloc(std::max<size_t>(1, size))) return p;
+    if (auto *p = std::malloc(std::max<size_t>(1, size))) {
+        if (sampleBuffers && size == sampleBuffers->bytes) {
+            auto &b = *sampleBuffers;
+            if (b.count == b.live.size()) { std::free(p); throw std::bad_alloc{}; }
+            b.live[b.count++] = p;
+            b.peak = std::max(b.count, b.peak);
+        }
+        return p;
+    }
     throw std::bad_alloc{};
 }
+void testFree(void *p) noexcept {
+    if (auto *b = sampleBuffers) {
+        auto end = b->live.begin() + b->count;
+        auto it = std::find(b->live.begin(), end, p);
+        if (it != end) *it = b->live[--b->count];
+    }
+    std::free(p);
+}
+}
+size_t peakLiveSampleBuffers(size_t frames, const std::function<void()> &run) {
+    SampleBuffers buffers{frames * sizeof(double)};
+    juce::ScopedValueSetter scope(sampleBuffers, &buffers);
+    run();
+    return buffers.peak;
 }
 void *operator new(std::size_t size) { return testAllocate(size); }
 void *operator new[](std::size_t size) { return testAllocate(size); }
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete[](void *p) noexcept { std::free(p); }
-void operator delete(void *p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
+void operator delete(void *p) noexcept { testFree(p); }
+void operator delete[](void *p) noexcept { testFree(p); }
+void operator delete(void *p, std::size_t) noexcept { testFree(p); }
+void operator delete[](void *p, std::size_t) noexcept { testFree(p); }
 
 namespace qianzou::ui {
 namespace {
 using fixture::require;
+juce::Thread::Priority currentPriority() {
+    struct Access : juce::Thread { using Thread::getPriority; };
+    auto readPriority = &Access::getPriority;
+    return (juce::Thread::getCurrentThread()->*readPriority)();
+}
 struct TinySession {
     Session session;
     Review review;
@@ -72,6 +107,13 @@ struct TinySession {
         review = qianzou::review(session, data, {}, state);
     }
 };
+void highPass(Track &track) {
+    track.plan = track.plan.clone();
+    auto op = value(track.plan["hpf"]);
+    put(op, "enabled", true);
+    put(op, "phase", "Min");
+    put(op, "hz", 1200.);
+}
 struct LowerFileLimit {
 #if !JUCE_WINDOWS
     rlimit saved{};
@@ -339,6 +381,9 @@ class SnapshotCapture {
         panel->sync(false);
         panel->select(0, {}, false);
         auto before = panel->player.newest;
+        panel->before.onClick();
+        require(!panel->player.newest->controls.after && before->channels.size() > 1 &&
+                    panel->player.newest->channels == before->channels, "monitor click replaced a route page");
         panel->curveSolo.onClick();
         require(panel->desk.channels[0].solo && panel->curveSolo.getToggleState() &&
                     panel->player.newest->routing == before->routing,
@@ -365,6 +410,187 @@ class SnapshotCapture {
         panel->moveFader(0, -1., true);
         require(sameDecision(panel->stateForSave()["hunYinQi"], panel->desk.save()),
                 "a subsequent persisted edit failed to capture the current mute");
+    }
+    static void idleRepaint(TinySession &s, Style &style) {
+        struct PaintCount final : juce::CachedComponentImage {
+            int requests = 0;
+            void paint(Graphics &) override {}
+            bool invalidateAll() override { ++requests; return false; }
+            bool invalidate(const Rectangle<int> &) override { return invalidateAll(); }
+            void releaseResources() override {}
+        };
+        HunYinQiPanel panel({style, s.session, s.review, s.prefs, s.state});
+        panel.stopTimer();
+        panel.needsProposal = false;
+        panel.desk.overview = panel.overviewWork.get();
+        panel.launched = panel.generation;
+        panel.initial = false;
+        panel.setSize(1150, 720);
+        panel.setVisible(true);
+        auto *paint = new PaintCount;
+        panel.setCachedComponentImage(paint);
+        panel.timerCallback();
+        require(paint->requests > 0, "panel repaint probe is inactive");
+        paint->requests = 0;
+        panel.timerCallback();
+        require(!paint->requests, "unchanged mixer tick requested a repaint");
+    }
+    static void silentTail(const File &root) {
+        constexpr int rate = 16000, boundary = 2 * rate;
+        TinySession s(root.getChildFile("silent-fx-tail"), 1, boundary);
+        auto chain = xiaoGuoQiChuanJieDefaults();
+        put(chain, "enabled", true);
+        put(chain, "tail", 3.);
+        auto slot = baoHeQiSlot();
+        put(slot, "os", 1);
+        put(chain, "plugins", juce::Array<var>{slot});
+        auto op = object();
+        put(op, "value", chain);
+        put(s.review.tracks.front().plan, "xiaoGuoQiChuanJie", op);
+        HunYinQiDesk desk(s.review, {});
+        desk.channels.front().db = 0;
+        auto section = prepareSection(s.session, s.review, desk, s.prefs, rate, {0, 3});
+        auto meta = s.prefs.cache.getChildFile("hunYinQi").findChildFiles(File::findFiles, false, "*.json");
+        require(meta.size() == 1, "expected a single FX spool");
+        auto spool = juce::JSON::parse(meta[0]);
+        require(int(spool["stored"]) == boundary && int(spool["frames"]) > boundary,
+                "FX fixture needs a silent tail starting on the second block, stored=" + spool["stored"].toString());
+        HunYinQiPlayer player;
+        player.update(section, desk, 0, {});
+        player.prepareToPlay(16, rate);
+        HunYinQiPlayer::Frame frame;
+        int visits = 0;
+        require(player.render(*player.newest, (boundary - 1.) / rate, &frame, 1, false, &visits) == 1 &&
+                    visits > 0 && frame.master.l != 0., "processed route was silent before its stored end");
+        visits = 0;
+        require(player.render(*player.newest, 2., &frame, 1, false, &visits) == 1 &&
+                    visits == 0 && frame.master.l == 0., "visited a processed lane past its stored end");
+    }
+    static void checkProgressiveOutput(const HunYinQiDesk &desk, std::shared_ptr<const HunYinQiBlock> block) {
+        auto section = std::make_shared<HunYinQiSection>();
+        section->rate = 16000;
+        section->ready = block->frames;
+        section->stretch = {0, block->frames / 16000.};
+        section->blocks = {block};
+        HunYinQiPlayer player;
+        player.update(section, desk, 0., {});
+        player.prepareToPlay(64, 16000);
+        player.running = true;
+        juce::AudioBuffer<float> bus(2, 64);
+        player.getNextAudioBlock({&bus, 0, 64});
+        for (int i = 0; i < 64; ++i)
+            require(bus.getSample(0, i) == float(block->stems[0].after[0][i]) &&
+                        bus.getSample(1, i) == float(block->stems[1].before[0][i]),
+                    "progressive playback did not play wet left and dry right");
+    }
+    static void boundary(TinySession &s) {
+        HunYinQiDesk desk(s.review, {});
+        desk.channels.resize(1);
+        desk.channels[0].db = desk.channels[0].pan = 0.;
+        auto section = std::make_shared<HunYinQiSection>();
+        section->rate = 16000;
+        section->ready = 8;
+        section->stretch = {0, 8. / 16000};
+        section->pages = MixerPages::stream(4, 8, [id = desk.channels[0].id](size_t pos, size_t n) {
+            auto block = std::make_shared<HunYinQiBlock>();
+            block->frames = n;
+            Audio ramp(1, std::vector<double>(n));
+            for (size_t i = 0; i < n; ++i) ramp[0][i] = (pos + i) / 16.;
+            block->stems.push_back({id, {}, std::move(ramp), {}});
+            return block;
+        });
+        section->blocks = {section->pages->firstBlock()};
+        HunYinQiPlayer player;
+        player.update(section, desk, 0, {});
+        player.prepareToPlay(16, 32000);
+        player.running = true;
+        juce::AudioBuffer<float> bus(2, 16);
+        player.getNextAudioBlock({&bus, 0, 16});
+        require(bus.getSample(0, 6) == 3.f / 16 && bus.getSample(0, 7) == 3.5f / 16 &&
+                    bus.getSample(0, 8) == 4.f / 16, "resampling held the last sample at a page boundary");
+    }
+    static void devices(TinySession &s) {
+        struct Headless final : juce::AudioDeviceManager {
+            void createAudioDeviceTypes(juce::OwnedArray<juce::AudioIODeviceType> &) override {}
+        };
+        int managers = 0;
+        auto factory = [&] { ++managers; return std::make_unique<Headless>(); };
+        OriginalPlayer original(factory);
+        HunYinQiPlayer mixer(factory);
+        require(!managers, "constructing players created an audio device manager");
+        require(original.toggle().failed() && mixer.play().failed() && !managers, "empty playback created a device manager");
+        auto file = s.session.trackRoot.getChildFile(s.session.tracks[0]);
+        require(original.select(file).wasOk(), "load audition");
+        auto block = std::make_shared<HunYinQiBlock>();
+        auto audio = readAudio(file, block->rate);
+        block->frames = audio.front().size();
+        block->stems.push_back({s.session.tracks[0], {}, std::move(audio), {}});
+        auto section = std::make_shared<HunYinQiSection>();
+        section->rate = int(block->rate);
+        section->ready = block->frames;
+        section->stretch = {0, block->frames / block->rate};
+        section->blocks = {block};
+        mixer.update(section, HunYinQiDesk(s.review, {}), 0., {});
+        require(!managers, "loading audio created a device manager");
+        original.toggle();
+        require(managers == 1, "first original audition must create one device manager");
+        mixer.play();
+        require(managers == 2, "first mixer play must create one device manager");
+    }
+    static void claimOrder(TinySession &s, Style &style) {
+        HunYinQiPanel panel({style, s.session, s.review, s.prefs, s.state});
+        panel.stopTimer();
+        panel.setSize(1000, 720);
+        int solo = int(panel.desk.channels.size()) - 1, selected = solo - 1, background = solo - 2;
+        require(!panel.strips.empty() && !panel.strips.contains(background), "expected an offscreen background channel");
+        int visible = panel.strips.begin()->first;
+        panel.desk.channels[solo].solo = true;
+        panel.desk.primary = selected;
+        panel.sync(false);
+        auto desk = panel.desk;
+        auto &ch = panel.desk.channels;
+        desk.channels = {ch[background], ch[visible], ch[selected], ch[solo]};
+        StringArray claims;
+        auto prefs = s.prefs;
+        prefs.cache = prefs.home.getChildFile("claim-order-cache");
+        prepareSection(s.session, s.review, desk, prefs, 16000, {0, .016}, {}, {}, {}, {}, false,
+            [&] { return *panel.jobs->preferred.load(); }, 2, 1024ull << 20,
+            [&](const String &id, uint64_t) { claims.add(id); });
+        require(claims == StringArray{ch[solo].id, ch[selected].id, ch[visible].id, ch[background].id},
+                "group claims did not follow solo, selection, viewport and background order");
+    }
+    static void pendingExport(const File &root, Style &style) {
+        TinySession song(root.getChildFile("pending-export"), 1);
+        highPass(song.review.tracks.front());
+        song.prefs.mixBits = 32;
+        HunYinQiPanel panel({style, song.session, song.review, song.prefs, song.state});
+        panel.stopTimer();
+        panel.desk.stretch = {0, .512};
+        panel.desk.channels[0].db = 0.;
+        panel.output = root;
+        auto complete = prepareSection(song.session, song.review, panel.desk, song.prefs, 16000, panel.desk.stretch,
+            [&](auto part) {
+                if (panel.section) return;
+                require(part->preparingAfter && part->processed.empty(), "expected the dry startup publication");
+                panel.section = part;
+                panel.published = panel.generation;
+                panel.chooseExport(false, "WAV");
+                panel.summing.wait();
+                panel.workTick();
+                require(panel.writing.valid(), "pending export did not start writing");
+                panel.writing.wait();
+                panel.workTick();
+            }, {}, {}, {}, true);
+        double rate = 0;
+        auto exported = readAudio(panel.lastFile, rate);
+        auto wet = mixSection(*complete, panel.desk, song.prefs.panLaw);
+        auto dry = mixSection(*complete, panel.desk, song.prefs.panLaw, false);
+        require(rate == 16000 && exported.size() == wet.size() && wet != dry, "export fixture lacks a wet/dry difference");
+        for (size_t c = 0; c < wet.size(); ++c) {
+            require(exported[c].size() == wet[c].size(), "pending export length changed");
+            for (size_t i = 0; i < wet[c].size(); ++i)
+                require(std::abs(exported[c][i] - wet[c][i]) < 1.e-7, "exported dry samples while AFTER was pending");
+        }
     }
     static void menus(TinySession &s, Style &style) {
         Workbench w(style, s.prefs);
@@ -733,6 +959,190 @@ int mixerStressChecks(const File &root, String only) {
         require(sizeof(HunYinQiPanel) < 128 * 1024, "Mixer panel exceeds the test stack budget");
     });
     run("channel controls", [&] { SnapshotCapture::channelControls(s, style); });
+    run("idle repaint", [&] { SnapshotCapture::idleRepaint(s, style); });
+    run("page reader policy", [] {
+        using Priority = juce::Thread::Priority;
+        for (auto priority : {Priority::high, Priority::normal}) {
+            using Reading = std::tuple<juce::ThreadPool *, int, Priority>;
+            auto observed = std::make_shared<std::array<std::promise<Reading>, 2>>();
+            const size_t first = priority == Priority::high ? 4 : 0;
+            auto pages = MixerPages::stream(1, 8, [observed, first, caller = std::this_thread::get_id()](size_t pos, size_t n) {
+                if (std::this_thread::get_id() != caller && pos >= first && pos - first < 2) {
+                    auto *pool = MixerReadThreads::forRoutes(64, 3);
+                    auto &result = observed->at(pos - first);
+                    if (pool) {
+                        std::promise<Priority> actual;
+                        pool->addJob([&] { actual.set_value(currentPriority()); });
+                        result.set_value({pool, pool->getNumThreads(), actual.get_future().get()});
+                    } else {
+                        result.set_value({nullptr, 0, Priority::normal});
+                    }
+                }
+                auto block = std::make_shared<HunYinQiBlock>();
+                block->frames = n;
+                return block;
+            });
+            if (priority == Priority::normal) {
+                pages->refresh();
+            } else {
+                int slot;
+                pages->acquire(first, slot);
+                pages->release(slot);
+            }
+            auto [pool, helpers, actual] = observed->front().get_future().get();
+            auto [next, nextHelpers, nextPriority] = observed->back().get_future().get();
+            require(pool && helpers == (priority == Priority::high ? 3 : 1) && nextHelpers == helpers,
+                    "incorrect file reader count on a three-CPU host");
+            require(actual == priority && nextPriority == priority, "file reader has the wrong priority");
+            require(pool == next, "next page replaced the reader pool");
+        }
+    });
+    run("joined read budget", [&] {
+        TinySession joined(root.getChildFile("joined-read-budget"), 64, 256);
+        for (size_t i = 0; i < joined.review.tracks.size(); ++i)
+            put(joined.review.tracks[i].plan, "joinTrack", joined.session.tracks[(i + 1) % 64]);
+        HunYinQiDesk desk(joined.review, {});
+        auto section = prepareSection(joined.session, joined.review, desk, joined.prefs, 16000, {0, .016});
+        require(desk.channels.size() == 64 && section->readBytesPerSource > 0 &&
+                    3 * desk.channels.size() * section->readBytesPerSource <= (64u << 20),
+                "joined sources and wet spools exceed the section read budget");
+    });
+    run("startup ceilings", [] {
+        constexpr size_t page = 8, pageBytes = page * sizeof(double);
+        auto primed = [&](size_t requested, size_t budget) {
+            auto reads = std::make_shared<size_t>(0);
+            auto pages = MixerPages::stream(page, 128 * page, [reads, owner = std::this_thread::get_id()](size_t, size_t n) {
+                if (std::this_thread::get_id() == owner) ++*reads;
+                auto block = std::make_shared<HunYinQiBlock>();
+                block->frames = n;
+                block->reference = Audio(1, std::vector<double>(n));
+                return block;
+            }, {}, requested, budget);
+            return *reads;
+        };
+        require(primed(9 * page + 1, 100 * pageBytes) == 10 && primed(100 * page, 100 * pageBytes) == 64 &&
+                    primed(100 * page, 6 * pageBytes) == 6, "startup ignored its frame, page or byte limit");
+    });
+    run("source window opens", [&] {
+        juce::WavAudioFormat wav;
+        juce::AiffAudioFormat aiff;
+        for (auto *format : std::array<juce::AudioFormat *, 2>{&wav, &aiff}) {
+            auto name = "Adjacent" + format->getFileExtensions()[0];
+            auto file = root.getChildFile(name);
+            std::unique_ptr<juce::OutputStream> out = file.createOutputStream();
+            auto writer = format->createWriterFor(out, juce::AudioFormatWriterOptions{}.withSampleRate(16000)
+                                                       .withNumChannels(1).withBitsPerSample(24));
+            juce::AudioBuffer<float> audio(1, 80000);
+            std::fill_n(audio.getWritePointer(0), 80000, .125f);
+            require(writer && writer->writeFromAudioSampleBuffer(audio, 0, 80000), "write adjacent-page fixture");
+            writer.reset();
+            auto row = object(), manifest = object();
+            put(row, "original", name);
+            put(row, "path", name);
+            put(manifest, "outputs", juce::Array<var>{row});
+            put(manifest, "lengthSamples", 80000);
+            put(manifest, "rate", 16000);
+            int opens = 0, blocks = 0;
+            const std::function<void(int)> opened = [&](int delta) { if (delta > 0) ++opens; };
+            juce::ScopedValueSetter scope(MixerReadThreads::streamObserver, &opened);
+            prepareCuHunSection(root, manifest, [&](auto section) {
+                auto &lane = section->blocks.back()->stems.front().after.front();
+                require(lane.front() == .125 && lane.back() == .125, "adjacent-page samples changed");
+                ++blocks;
+            }, {}, {});
+            // One header validation and one buffered data open for both blocks.
+            require(blocks == 2 && opens == 2, "reopened adjacent pages of " + name);
+        }
+    });
+    run("DSP and reference pool", [&] {
+        TinySession song(root.getChildFile("pool-sharing"), 3);
+        HunYinQiDesk desk(song.review, {});
+        desk.reference = song.session.trackRoot.getChildFile(song.session.tracks[0]).getFullPathName();
+        std::mutex mutex;
+        std::set<std::thread::id> workers;
+        auto record = [&] {
+            auto *thread = juce::Thread::getCurrentThread();
+            require(thread && thread->getThreadName() == "Mixer DSP" && juce::ThreadPoolJob::getCurrentThreadPoolJob() &&
+                        currentPriority() == juce::Thread::Priority::low, "work escaped the low-priority DSP pool");
+            std::lock_guard lock(mutex);
+            workers.insert(std::this_thread::get_id());
+        };
+        bool reference = false;
+        std::atomic<int> processed{0};
+        auto section = prepareSection(song.session, song.review, desk, song.prefs, 16000, {0, .512},
+            [&](auto part) {
+                if (!reference && part->referenceInfo.isNotEmpty()) {
+                    reference = true;
+                    record();
+                }
+            }, {}, {}, [&](int n) { processed += n; record(); }, true, {}, 3);
+        require(reference && processed == 3 && section->dspWorkers == 2 && workers.size() <= 2,
+                "three CPUs must share two workers between DSP and reference alignment");
+        require(section->pages->requestedStartupFrames == 2u * section->rate, "Mixer did not request two startup seconds");
+    });
+    run("silent tail visits", [&] { SnapshotCapture::silentTail(root); });
+    run("interpolated boundary", [&] { SnapshotCapture::boundary(s); });
+    run("lazy devices", [&] { SnapshotCapture::devices(s); });
+    run("group claim order", [&] { SnapshotCapture::claimOrder(s, style); });
+    run("pending wet export", [&] { SnapshotCapture::pendingExport(root, style); });
+    run("progressive wet routes", [&] {
+        TinySession song(root.getChildFile("two-wet-routes"), 2);
+        for (auto &t : song.review.tracks) highPass(t);
+        HunYinQiDesk desk(song.review, {});
+        desk.channels[0].db = desk.channels[1].db = 0.;
+        desk.channels[0].pan = -1.;
+        desk.channels[1].pan = 1.;
+        auto firstId = desk.channels[0].id, secondId = desk.channels[1].id;
+        std::shared_ptr<const HunYinQiSection> published;
+        int attempts = 0;
+        Audio firstHeard, secondHeard;
+        // With one DSP worker the second claim waits here until the first publication has been read.
+        auto priority = [&] {
+            if (++attempts == 2) {
+                require(published->preparingAfter && published->processed == std::set<String>{firstId},
+                        "first wet group was not published before the second claim");
+                auto page = published->pages->read(0);
+                auto &first = page->stems[0], &second = page->stems[1];
+                require(first.id == firstId && !first.after.empty() && first.after != first.before &&
+                            second.id == secondId && second.after.empty() && !second.before.empty(),
+                        "progressive page did not combine a wet route and a dry route");
+                firstHeard = first.after;
+                secondHeard = second.before;
+                SnapshotCapture::checkProgressiveOutput(desk, page);
+            }
+            return StringArray{firstId, secondId};
+        };
+        auto done = prepareSection(song.session, song.review, desk, song.prefs, 16000, {0, .512},
+                                   [&](auto part) { published = part; }, {}, {}, {}, true, priority, 2);
+        auto page = done->pages->read(0);
+        require(!firstHeard.empty() && firstHeard == page->stems[0].after && secondHeard == page->stems[1].before &&
+                    secondHeard != page->stems[1].after, "progressive routes disagreed with the completed render");
+    });
+    run("concurrent group budget", [&] {
+        TinySession song(root.getChildFile("two-budgeted-groups"), 2);
+        HunYinQiDesk desk(song.review, {});
+        constexpr uint64_t budget = 8192 * 40;
+        std::promise<void> competing;
+        auto attempted = competing.get_future().share();
+        int decisions = 0, claims = 0;
+        uint64_t peak = 0;
+        auto priority = [&] {
+            if (++decisions == 2) competing.set_value();
+            return StringArray{};
+        };
+        prepareSection(song.session, song.review, desk, song.prefs, 16000, {0, .016}, {}, {}, {},
+            [&](int) { attempted.wait(); }, false, priority, 3, budget,
+            [&](const String &, uint64_t reserved) { ++claims; peak = std::max(peak, reserved); });
+        require(claims == 2 && peak == budget, "two individually admissible groups exceeded the shared memory budget");
+    });
+    run("stress diagnostics", [] {
+        std::ostringstream output;
+        Limits limits{output};
+        limits.maximum("peak_bytes", 120, 80);
+        limits.minimum("rendered_frames", 4, 8);
+        require(!limits.passed && output.str() == "FAIL peak_bytes=120 limit<=80\nFAIL rendered_frames=4 limit>=8\n",
+                "stress reporter lost a violation, its bound, or its failing status");
+    });
     run("shared runner timing", [] {
         StressTiming local, ci{true};
         require(!local.within(310., 12., 250., 1000.) && ci.within(310., 12., 250., 1000.) &&
@@ -832,6 +1242,33 @@ int mixerStressChecks(const File &root, String only) {
         prepareCuHunSection(s.session.source, manifest, [&](auto sec) { complete = sec->ready; }, {}, {});
         require(complete == 8192, "incomplete rendered section");
     });
+    run("open track streams", [&] {
+        auto manifest = object();
+        juce::Array<var> rows;
+        for (auto &name : s.session.tracks) {
+            auto row = object();
+            put(row, "original", name);
+            put(row, "path", name);
+            rows.add(row);
+        }
+        put(manifest, "outputs", rows);
+        put(manifest, "lengthSamples", 8192);
+        put(manifest, "rate", 16000);
+        int opens = 0, live = 0, peak = 0;
+        const std::function<void(int)> opened = [&](int delta) {
+            if (delta > 0) ++opens;
+            live += delta;
+            peak = std::max(peak, live);
+        };
+        juce::ScopedValueSetter scope(MixerReadThreads::streamObserver, &opened);
+        prepareCuHunSection(s.session.source, manifest, {}, {}, {});
+        require(rows.size() == 40 && opens >= 2 * rows.size() && live == 0, "incomplete rendered stream count");
+        require(peak < 32, "rendered playback retained 32 or more track streams");
+        opens = peak = 0;
+        songOverview(s.session, s.review, {});
+        require(opens >= 2 * rows.size() && live == 0, "incomplete overview stream count");
+        require(peak < 32, "song overview retained 32 or more track streams");
+    });
     run("single rendered clip", [&] {
         auto canonical = clipListData({{0., .5, .005, .01}});
         require(canonical.size() == 1 && canonical[0].size() == 4, "single exported clip lost its row");
@@ -926,6 +1363,8 @@ int mixerStressChecks(const File &root, String only) {
         prepareCuHunSection(s.session.source, manifest,
                             [&](auto section) {
                                 resident = 0;
+                                require(section->pages && section->pages->requestedStartupFrames == 2u * section->rate,
+                                        "rendered playback did not request two startup seconds");
                                 for (auto &b : section->blocks)
                                     for (auto &stem : b->stems)
                                         for (auto &ch : stem.after)

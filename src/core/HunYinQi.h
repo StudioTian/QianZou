@@ -40,7 +40,7 @@ struct HunYinQiDesk {
     HunYinQiDesk(const Review &, const var &saved, double tempo = 0);
     void startFaders(const std::map<String, double> &levels);
     void select(int, bool ctrl = false, bool shift = false, bool passSolo = true);
-    std::set<int> moveFader(int, double delta, bool alt = false);
+    std::set<int> moveFader(int, double delta, bool alt = false, size_t *linkVisits = nullptr);
     void link(int, bool range = false);
     void listen(int, bool solo);
     bool audible(int) const;
@@ -77,7 +77,8 @@ class MixerPages {
         std::function<Audio(size_t route, size_t start, size_t frames, bool after)> stem;
         std::function<Audio(size_t start, size_t frames)> reference;
     };
-    static std::shared_ptr<MixerPages> stream(size_t pageFrames, size_t total, Reader, Offline = {}, size_t startupFrames = 0);
+    static std::shared_ptr<MixerPages> stream(size_t pageFrames, size_t total, Reader, Offline = {},
+                                              size_t startupFrames = 0, size_t startupBytes = 576u << 20);
     const Offline offline;
     std::shared_ptr<const HunYinQiBlock> firstBlock() const;
     void refresh();
@@ -86,14 +87,16 @@ class MixerPages {
     const HunYinQiBlock *acquire(size_t index, int &slot, bool prefetch = true) noexcept;
     void release(int slot) noexcept;
     bool failed() const;
-    const size_t pageFrames;
+    const size_t pageFrames, requestedStartupFrames;
 
   private:
-    MixerPages(size_t frames, size_t total, Reader, Offline, size_t startupFrames);
+    MixerPages(size_t frames, size_t total, Reader, Offline, size_t startupFrames, size_t startupBytes);
     struct Data;
     std::unique_ptr<Data> data;
 };
 struct HunYinQiSection {
+    size_t readBytesPerSource = 0;
+    int dspWorkers = 0;
     std::shared_ptr<MixerPages> pages;
     std::set<String> processed;
     std::map<String, std::shared_ptr<const std::vector<Clip>>> clips;
@@ -118,7 +121,9 @@ std::shared_ptr<const HunYinQiSection>
 prepareSection(const Session &, const Review &, const HunYinQiDesk &, const Settings &, int rate, Stretch,
                const SectionUpdate &publish = {}, const Cancel &cancel = {},
                std::function<void(bool)> memoryNotice = {}, const std::function<void(int)> &channelsPrepared = {},
-               bool live = false, const std::function<StringArray()> &priority = {});
+               bool live = false, const std::function<StringArray()> &priority = {},
+               int cpus = juce::SystemStats::getNumCpus(), uint64_t groupBudget = 1024ull << 20,
+               const std::function<void(const String &, uint64_t)> &onClaim = {});
 std::vector<double> songOverview(const Session &, const Review &, const Cancel & = {});
 int mixSampleRate(const Review &);
 File referenceFile(const Session &, const Review &, const HunYinQiDesk &);

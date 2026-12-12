@@ -14,7 +14,8 @@ class HunYinQiPlayer final : private juce::AudioIODeviceCallback {
     struct Bar {
         float peak = 0, rms = 0;
     };
-    HunYinQiPlayer();
+    using DeviceFactory = std::function<std::unique_ptr<juce::AudioDeviceManager>()>;
+    explicit HunYinQiPlayer(DeviceFactory = [] { return std::make_unique<juce::AudioDeviceManager>(); });
     ~HunYinQiPlayer() override;
     void update(std::shared_ptr<const HunYinQiSection>, const HunYinQiDesk &, double panLaw, MonitorSettings);
     void updateMatches(std::shared_ptr<const HunYinQiSection>);
@@ -63,7 +64,8 @@ class HunYinQiPlayer final : private juce::AudioIODeviceCallback {
         Stereo monitor, master;
         double preSquared = 0;
     };
-    int render(const Scene &, double seconds, Frame *, int count, bool meters);
+    template <typename Counter = std::nullptr_t>
+    int render(const Scene &, double seconds, Frame *, int count, bool meters, Counter laneVisits = nullptr);
     void collectScenes();
     void publish(std::shared_ptr<const Scene>);
     std::shared_ptr<const Scene> newest;
@@ -76,6 +78,7 @@ class HunYinQiPlayer final : private juce::AudioIODeviceCallback {
     int64_t emittedFrames = 0;
     std::atomic<double> clock{0}, requested{-1};
     std::atomic<bool> running{false};
+    DeviceFactory makeDevices;
     std::unique_ptr<juce::AudioDeviceManager> devices;
     static constexpr int capacity = 32768;
     juce::AbstractFifo fifo{capacity};

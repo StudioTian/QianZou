@@ -205,6 +205,7 @@ class WindowInput final : public juce::InputStream {
     WindowInput(const File &file, juce::int64 bytes)
         : length(bytes), fd(::open(file.getFullPathName().toRawUTF8(), O_RDONLY)) {
         if (fd < 0) return;
+        MixerReadThreads::streamCountChanged(1);
 #if JUCE_MAC
         ::fcntl(fd, F_RDAHEAD, 0);
 #else
@@ -212,7 +213,10 @@ class WindowInput final : public juce::InputStream {
 #endif
     }
     ~WindowInput() override {
-        if (fd >= 0) ::close(fd);
+        if (fd >= 0) {
+            ::close(fd);
+            MixerReadThreads::streamCountChanged(-1);
+        }
     }
     bool openedOk() const { return fd >= 0; }
     juce::int64 getTotalLength() override { return length; }
@@ -244,9 +248,14 @@ class WindowInput final : public juce::InputStream {
     WindowInput(const File &file, juce::int64 bytes)
         : handle(CreateFileW(file.getFullPathName().toWideCharPointer(), GENERIC_READ,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                             FILE_ATTRIBUTE_NORMAL, nullptr)), length(bytes) {}
+                             FILE_ATTRIBUTE_NORMAL, nullptr)), length(bytes) {
+        if (openedOk()) MixerReadThreads::streamCountChanged(1);
+    }
     ~WindowInput() override {
-        if (openedOk()) CloseHandle(handle);
+        if (openedOk()) {
+            CloseHandle(handle);
+            MixerReadThreads::streamCountChanged(-1);
+        }
     }
     bool openedOk() const { return handle != INVALID_HANDLE_VALUE; }
     juce::int64 getTotalLength() override { return length; }
@@ -324,13 +333,22 @@ Audio readSpool(const Spool &p, int64_t start, size_t frames, SpoolWindow *windo
                                                       int(count));
     return out;
 }
-std::unique_ptr<juce::AudioFormatReader> openAudio(const File &file) {
+using WindowReader = std::unique_ptr<juce::AudioFormatReader, decltype([](juce::AudioFormatReader *reader) {
+    delete reader;
+    MixerReadThreads::streamCountChanged(-1);
+})>;
+WindowReader openReader(juce::AudioFormatManager &formats, const File &file) {
+    WindowReader reader(formats.createReaderFor(file));
+    if (reader) MixerReadThreads::streamCountChanged(1);
+    return reader;
+}
+WindowReader openAudio(const File &file) {
     struct Formats {
         juce::AudioFormatManager manager;
         Formats() { manager.registerBasicFormats(); }
     };
     thread_local Formats formats;
-    std::unique_ptr<juce::AudioFormatReader> reader(formats.manager.createReaderFor(file));
+    auto reader = openReader(formats.manager, file);
     require(reader && reader->numChannels && reader->sampleRate > 0, "Cannot read " + file.getFileName());
     return reader;
 }
@@ -652,7 +670,7 @@ void prepareCuHunSection(const File &root, const var &manifest, const SectionUpd
         auto f = root.getChildFile(path);
         require(f.isAChildOf(root) && !path.contains("..") && !File::isAbsolutePath(path),
                 "Invalid rendered audio path");
-        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(f));
+        auto reader = openReader(formats, f);
         require(reader && reader->numChannels > 0 && reader->sampleRate == rate && reader->lengthInSamples >= length,
                 "Missing or changed rendered audio: " + path);
         return reader;
@@ -685,7 +703,7 @@ void prepareCuHunSection(const File &root, const var &manifest, const SectionUpd
         channels += std::min(2u, reader->numChannels);
     }
     auto path = manifest["referencePath"].toString();
-    std::unique_ptr<juce::AudioFormatReader> ref;
+    WindowReader ref;
     auto offset = std::make_shared<std::atomic<double>>(0.);
     std::function<RefTiming()> alignReference;
     if (File::isAbsolutePath(referenceChoice) && prefs) {
@@ -702,7 +720,7 @@ void prepareCuHunSection(const File &root, const var &manifest, const SectionUpd
             mix.tracks.push_back(std::move(tr));
         }
         File chosen(referenceChoice);
-        ref.reset(formats.createReaderFor(chosen));
+        ref = openReader(formats, chosen);
         require(ref != nullptr, "Cannot open selected reference");
         *offset = std::numeric_limits<double>::quiet_NaN();
         alignReference = [source = std::move(source), mix = std::move(mix), prefs, chosen, &cancel] {
@@ -812,7 +830,7 @@ std::vector<double> songOverview(const Session &s, const Review &r, const Cancel
         if (t.parent.isEmpty() && (t.enabled || t.hunYinQi) && !t.removed) {
             checkCancel(cancel);
             auto file = s.trackRoot.getChildFile(t.sourceName());
-            std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+            auto reader = openReader(formats, file);
             require(reader && reader->sampleRate > 0 && reader->numChannels > 0, "Cannot read " + t.name);
             sources.push_back(file);
             rate = std::max(rate, reader->sampleRate);
@@ -826,7 +844,7 @@ std::vector<double> songOverview(const Session &s, const Review &r, const Cancel
         Audio sum(2, std::vector<double>(length));
         for (auto &file : sources) {
             checkCancel(cancel);
-            std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+            auto reader = openReader(formats, file);
             require(reader && reader->numChannels > 0, "Cannot read song overview");
             double ratio = reader->sampleRate / rate;
             for (int pos = 0; pos < length; pos += 4096) {
@@ -876,7 +894,9 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                                                       int rate, Stretch stretch, const SectionUpdate &publish,
                                                       const Cancel &cancel, std::function<void(bool)>,
                                                       const std::function<void(int)> &channelsPrepared, bool live,
-                                                      const std::function<StringArray()> &priority) {
+                                                      const std::function<StringArray()> &priority, int cpus,
+                                                      uint64_t groupBudget,
+                                                      const std::function<void(const String &, uint64_t)> &onClaim) {
     MixerReadThreads readers(juce::Thread::Priority::normal);
     require(rate >= 4000 && rate <= 768000 && stretch.start >= 0 && stretch.length > 0 &&
                 (stretch.start + stretch.length) * rate < double(INT64_MAX),
@@ -970,6 +990,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     section->rate = rate;
     section->stretch = stretch;
     section->reference = sources->reference;
+    section->readBytesPerSource = readBuffer;
     bool streamed = live || order.size() > 32 || double(lanes) * total * 8 > (64u << 20);
     auto emit = [&] {
         if (publish) publish(std::make_shared<HunYinQiSection>(*section));
@@ -1121,14 +1142,15 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
         std::lock_guard lock(publisher);
         notices.addArray(warnings);
     };
-    const auto limit = std::min<uint64_t>(1024ull << 20, freeMemory() / 2);
+    const auto limit = std::min<uint64_t>(groupBudget, freeMemory() / 2);
     uint64_t inUse = 0;
     std::condition_variable released;
-    int workers = std::min<int>(std::clamp(juce::SystemStats::getNumCpus() - 1, 1, 4), int(groups.size()));
+    int workers = std::min<int>(std::clamp(cpus - 1, 1, 4), int(groups.size()));
     juce::ThreadPool pool(juce::ThreadPoolOptions{}.withThreadName("Mixer DSP")
                               .withNumberOfThreads(std::max(1, workers))
                               .withDesiredThreadPriority(juce::Thread::Priority::low));
     MixerJobs jobs(pool);
+    section->dspWorkers = pool.getNumThreads();
     if (sources->reference != File{}) jobs.add(alignReference);
     for (int i = 0; i < workers; ++i)
         jobs.add([&] {
@@ -1167,6 +1189,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                         }
                         chosen->claimed = true;
                         inUse += chosen->work;
+                        if (onClaim) onClaim(sources->routes[chosen->members.front()].id, inUse);
                     }
                     process(*chosen);
                     {

@@ -133,25 +133,6 @@ var fields(std::initializer_list<std::pair<const char *, var>> pairs) {
     return result;
 }
 
-struct Limits {
-    bool passed = true;
-    void maximum(const String &name, double actual, double limit) {
-        if (actual <= limit) return;
-        std::cerr << "FAIL " << name << "=" << actual << " limit<=" << limit << std::endl;
-        passed = false;
-    }
-    void positive(const String &name, double actual) {
-        if (actual > 0) return;
-        std::cerr << "FAIL " << name << "=" << actual << " limit>0" << std::endl;
-        passed = false;
-    }
-    void minimum(const String &name, double actual, double limit) {
-        if (actual >= limit) return;
-        std::cerr << "FAIL " << name << "=" << actual << " limit>=" << limit << std::endl;
-        passed = false;
-    }
-};
-
 class CallbackClock {
   public:
     void wait(size_t frame) {

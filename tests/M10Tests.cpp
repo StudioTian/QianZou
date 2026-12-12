@@ -7,6 +7,7 @@
 #include <numbers>
 
 using namespace qianzou;
+size_t peakLiveSampleBuffers(size_t frames, const std::function<void()> &);
 int m10Tests(const File &root) {
     int n = 0;
     auto check = [&](bool yes, String what) {
@@ -73,9 +74,15 @@ int m10Tests(const File &root) {
     multiple.plan = right.clone();
     auto controls = value(multiple.plan["quLouYin"]);
     auto guide = controls["references"][0].clone();
-    put(guide, "spill", double(guide["spill"]) / std::sqrt(2.));
-    put(controls, "references", juce::Array<var>{guide, guide});
-    auto reduced = prepareAudio(drum.session, multiple, fixture::CloseDrums::rate, prefs).audio;
+    put(guide, "spill", double(guide["spill"]) / std::sqrt(8.));
+    juce::Array<var> guides;
+    guides.insertMultiple(0, guide, 8);
+    put(controls, "references", guides);
+    Audio reduced;
+    auto live = peakLiveSampleBuffers(drum.snare.front().size(), [&] {
+        reduced = prepareAudio(drum.session, multiple, fixture::CloseDrums::rate, prefs).audio;
+    });
+    check(live > 0 && live < 8, "multi-guide processing retained eight full-length sample buffers");
     double guideError = 0;
     for (size_t i = 0; i < joined[0].size(); ++i)
         guideError = std::max(guideError, std::abs(joined[0][i] - reduced.at(0).at(i)));
