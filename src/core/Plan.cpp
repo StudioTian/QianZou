@@ -212,10 +212,7 @@ String safeName(String s) {
     if (s.isEmpty())
         s = "Untitled";
     auto device = s.upToFirstOccurrenceOf(".", false, false).toUpperCase();
-    if (StringArray{"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}.contains(device) ||
-        ((device.startsWith("COM") || device.startsWith("LPT")) && device.length() == 4 &&
-         juce::CharacterFunctions::isDigit(device[3])))
-        s = "_" + s;
+    if (windowsDevice(device)) s = "_" + s;
     return s;
 }
 String familyColour(const String &family) {

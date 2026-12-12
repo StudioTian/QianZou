@@ -31,6 +31,8 @@ inline var copyObject(const var &source) {
     return copy;
 }
 String fileId(const File &);
+// base is the upper-cased name part before the first '.'.
+bool windowsDevice(const String &base);
 bool saveJson(const File &, const var &);
 
 struct Settings {

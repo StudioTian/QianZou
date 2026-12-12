@@ -11,6 +11,11 @@ String fileId(const File &f) {
 #endif
     return juce::SHA256(path.toUTF8()).toHexString();
 }
+bool windowsDevice(const String &base) {
+    return StringArray{"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}.contains(base) ||
+           (base.length() == 4 && (base.startsWith("COM") || base.startsWith("LPT")) &&
+            juce::CharacterFunctions::isDigit(base[3]));
+}
 static bool writeText(const File &file, const String &text) {
     // Concurrent first writes can create any of the same parent directories.
     // create_directories treats an already-created directory as success.
@@ -180,8 +185,7 @@ bool safeName(const String &name) {
     for (auto part : StringArray::fromTokens(name, "/", "")) {
         auto base = part.upToFirstOccurrenceOf(".", false, false).toUpperCase();
         if (part.isEmpty() || part == "." || part == ".." || part.endsWithChar('.') || part.endsWithChar(' ') ||
-            StringArray{"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}.contains(base) ||
-            ((base.startsWith("COM") || base.startsWith("LPT")) && base.length() == 4))
+            windowsDevice(base))
             return false;
     }
     return true;

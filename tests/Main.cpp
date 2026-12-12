@@ -365,6 +365,20 @@ void analysisTests(const File &root) {
     auto invalid = s.library.getChildFile("Unreadable.rar");
     require(invalid.replaceWithText("invalid archive"), "Archive fixture");
     s.sevenZip = root.getChildFile("missing-7z.exe");
+    auto scanZip = [&](const String &folderName, const String &member) {
+        auto dir = root.getChildFile(folderName);
+        require(dir.createDirectory().wasOk(), "Create ZIP fixture folder");
+        juce::ZipFile::Builder zip;
+        zip.addFile(sine, 5, member);
+        auto stream = dir.getChildFile("Session.zip").createOutputStream();
+        require(stream && zip.writeToStream(*stream, nullptr), "Build ZIP member name fixture");
+        stream.reset();
+        return scanLibrary(dir, s);
+    };
+    auto comp = scanZip("comp-folder", "Comp/Lead.wav");
+    require(comp.size() == 1 && comp[0].error.isEmpty() && comp[0].tracks.size() == 1, "Accept Comp/Lead.wav");
+    auto com1 = scanZip("device-name", "COM1.wav");
+    require(com1.size() == 1 && com1[0].error.isNotEmpty(), "Reject COM1.wav");
     auto sessions = scanLibrary(s.library, s);
     require(sessions.size() == 3, "Library folder and archives");
     auto find = [&](File f) -> Session {
