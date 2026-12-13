@@ -12,6 +12,12 @@ using namespace qianzou;
 namespace qianzou {
 struct AuditionPlaybackTest {
     static void run(const std::function<void(bool, String)> &check) {
+        for (bool beforeMatched : {true, false}) {
+            double expected = beforeMatched ? .4 : .1;
+            for (double blend : {0., .5, 1.})
+                check(std::abs(auditionSample(.1, .4, blend, .25, beforeMatched) - expected) < 1.e-9,
+                      "Listening level stays at the window's reference through the A/B crossfade");
+        }
         OriginalPlayer player;
         player.useTimeline();
         player.select({}, 1.);

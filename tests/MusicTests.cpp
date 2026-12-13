@@ -74,6 +74,26 @@ int musicTests(const File &root) {
     auto dir = root.getChildFile("Music tests");
     dir.createDirectory();
     auto settings = Settings::load(dir.getChildFile("profile"));
+    {
+        auto source = object(), detected = object(), state = object(), timing = object(), notes = object();
+        put(detected, "bpm", 80.); put(detected, "fixed", false); put(detected, "key", "C major");
+        put(source, "detected", detected);
+        put(notes, "message", "Tempo 125, in D minor."); put(state, "notes", notes);
+        auto m = musicalDecisions(source, state);
+        check((double)m["bpm"] == 125 && keyLetters(m["key"]) == "Dm" && !(bool)m["measuredFixed"],
+              "Notes default preserves the measured unsteady beat");
+        put(timing, "tempoSource", "detected"); put(timing, "keySource", "detected"); put(state, "timing", timing);
+        m = musicalDecisions(source, state);
+        check((double)m["bpm"] == 80 && !(bool)m["fixed"] && keyLetters(m["key"]) == "C",
+              "Measured tempo and key remain selectable with notes present");
+        put(timing, "keySource", "manual"); put(timing, "key", "Ebm");
+        check(musicalDecisions(source, state)["key"].toString() == "Ebm" && keyLetters("bad key").isEmpty(),
+              "Manual key in DAW spelling and invalid input");
+        std::array<double,12> fifths{}, bass{};
+        fifths[0] = 1.; fifths[7] = .8; bass[0] = 1.;
+        double confidence;
+        check(musicalKey(fifths, bass, confidence).contains("mode unclear"), "Fifths alone do not imply a major key");
+    }
     auto notes = parseNotes("tempo 128, 3/4, in D minor. Solo at 2:10. Good take 3. Don't use take 2.");
     check((double)notes["bpm"] == 128 && (int)notes["numerator"] == 3 && notes["key"].toString() == "D minor",
           "English tempo, metre and key");
@@ -289,6 +309,29 @@ int musicTests(const File &root) {
     analyseMusic(session, r, settings, state);
     auto &mic = *std::find_if(r.tracks.begin(), r.tracks.end(), [](auto &t) { return t.name == "Kick Out.wav"; });
     check(enabled(mic.plan["duiQi"]), "real session mic grouping");
+    {
+        auto checked = [&](const Track &track, String name) {
+            return std::any_of(track.warnings.begin(), track.warnings.end(), [&](const auto &w) {
+                return w.name == name && w.checked;
+            });
+        };
+        check(checked(mic, "Align") && checked(mic, "Polarity") && enabled(mic.plan["invertTrack"]),
+              "the table shows aligned timing and polarity on the measured microphone");
+        auto edited = state.clone(), entry = copyObject(edited.getProperty(mic.name, {})), flip = object();
+        put(flip, "enabled", false); put(entry, "invertTrack", flip); put(edited, mic.name, entry);
+        auto revised = review(session, data, {}, edited);
+        auto it = std::find_if(revised.tracks.begin(), revised.tracks.end(), [&](const auto &t) { return t.name == mic.name; });
+        check(it != revised.tracks.end() && checked(*it, "Align") && !checked(*it, "Polarity") &&
+              enabled(it->plan["duiQi"]) && !enabled(it->plan["invertTrack"]), "polarity is independently switchable");
+        auto wet = prepareAudio(session, mic, rate, settings, true).audio;
+        auto off = prepareAudio(session, *it, rate, settings, true).audio;
+        bool signal = false;
+        for (size_t i = 0; i < wet.front().size(); ++i) {
+            if (std::abs(wet.front()[i] + off.front()[i]) > 1.e-8) throw std::runtime_error("polarity did not invert PCM");
+            signal |= std::abs(wet.front()[i]) > .01;
+        }
+        check(signal, "per-track polarity changes audible PCM with alignment still on");
+    }
     auto u = object(), entry = object();
     put(u, "enabled", true);
     put(u, "option", "USER");

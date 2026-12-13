@@ -148,6 +148,7 @@ Audio corrected(const Session &s, const Track &t, double target, const Settings 
         a = resample(a, rate, target, cancel);
     if (enabled(t.plan["dc"]))
         removeDc(a, target);
+    applyTrackPolarity(a, t);
     if (a.size() == 2 && enabled(t.plan["polarity"]))
         for (auto &x : a[1])
             x = -x;
@@ -214,6 +215,13 @@ void subtractBleed(Audio &target, const Audio &removed) {
         for (size_t i = 0; i < target[c].size(); ++i) target[c][i] -= removed[c][i];
 }
 } // namespace
+void applyTrackPolarity(Audio &audio, const Track &t) {
+    auto polarity = t.plan["invertTrack"], align = t.plan["duiQi"];
+    bool alignInverts = enabled(align) && !(bool)value(align)["vocal"] && (bool)value(align)["invert"];
+    if (polarity.isObject() && enabled(polarity) != alignInverts)
+        for (auto &lane : audio)
+            for (auto &x : lane) x = -x;
+}
 void applyQuLouYin(Audio &target, const Audio &references, double amount) {
     if (amount <= 0 || target.empty() || target.front().empty()) return;
     bool signal = false;

@@ -781,6 +781,10 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
         return songOverview(s, r, [&jobs] { return jobs->stopping.load(); });
     });
     addChildComponent(progressDot);
+    addAndMakeVisible(openingBar);
+    openingBar.setName(TRANS("Preparing the mixer"));
+    openingBar.setPercentageDisplay(false);
+    play.setEnabled(false);
     response = std::make_unique<ResponsePlot>(ctx.style, false);
     response->compact = true;
     addAndMakeVisible(*response);
@@ -1111,7 +1115,7 @@ void HunYinQiPanel::request() {
     inform(cuHun?"Loading rendered tracks…"_js:"Preparing AFTER…"_js);
 }
 bool HunYinQiPanel::filling() const {
-    return preparationError.isEmpty() && section && (section->preparingAfter || section->ready < (size_t)std::llround(section->stretch.length * section->rate));
+    return preparationError.isEmpty() && section && (published != generation || !section->complete());
 }
 void HunYinQiPanel::Jobs::publish(unsigned version, std::shared_ptr<const HunYinQiSection> next) {
     std::lock_guard guard(updatesMutex);
@@ -1225,11 +1229,8 @@ void HunYinQiPanel::timerCallback() {
             if (auto change = section->monoChanges.find(t->name); change != section->monoChanges.end())
                 for (auto *c : cards)
                     if (c->getName() == "kuanDu") c->kuanDuReading(change->second);
-        if (initial && section->ready) {
-            initial = false;
-            repaint();
-        }
-        bool complete = !filling();
+        bool playable = section->canStart(cuHun || desk.started);
+        bool complete = section->complete();
         if(cuHun && !section->renderedOverview.empty())desk.overview=section->renderedOverview;
         if (complete) {
             bool needs = !desk.started || std::any_of(desk.channels.begin(), desk.channels.end(),
@@ -1240,14 +1241,14 @@ void HunYinQiPanel::timerCallback() {
                 pendingDesk = false;
                 savedMutes.clear();
             }
-            initial = false;
             inform(section->xiaoGuoQiChuanJieNotice.isNotEmpty()?section->xiaoGuoQiChuanJieNotice:cuHun?"Rendered audio":section->referenceInfo.isNotEmpty()?section->referenceInfo:String("This session"));
         }
+        if (initial && playable) { initial = false; repaint(); }
         if (samePreparation && section->preparingAfter) {
             player.updateMatches(section);
             master->refreshReference();
             scheduleReferenceMatch();
-        } else if (!initial)
+        } else
             sync(false);
         longestPublicationMs = std::max(longestPublicationMs, juce::Time::getMillisecondCounterHiRes() - start);
     }
@@ -1262,14 +1263,16 @@ void HunYinQiPanel::timerCallback() {
             }
         }
     }
-    if (!preparation.valid() && launched != generation)
+    if (!preparation.valid() && launched != generation && !(initial && needsProposal && overviewWork.valid()))
         startPrepare();
+    openingFraction = prepared > 0 && !desk.channels.empty() ? std::min(.99, double(prepared) / desk.channels.size()) : -1.;
+    openingBar.setVisible(initial);
     cancel.setVisible(initial);
     accept.setEnabled(!initial);
     progressDot.setVisible(!initial && filling());
     progressDot.setColour(juce::Label::textColourId, ctx.style.red);
     progressDot.setAlpha((float)(.65 + .35 * std::sin(lastTick / 190.)));
-    play.setEnabled(section && !initial);
+    play.setEnabled(section && !initial && preparationError.isEmpty());
     play.setButtonText((player.playing() ? "■  "_js : "▶  "_js) + timeLabel(player.position()));
     workTick();
     if (section && section->pages && section->pages->failed()) {
@@ -1290,7 +1293,7 @@ void HunYinQiPanel::timerCallback() {
 void HunYinQiPanel::togglePlay() {
     if (player.playing())
         player.stop();
-    else if (!initial) {
+    else if (section && !initial && preparationError.isEmpty()) {
         auto ok = player.play();
         if (ok.failed())
             inform(ok.getErrorMessage());
@@ -1370,6 +1373,7 @@ void HunYinQiPanel::layout(Rectangle<int> a) {
         if(c->isVisible())c->setBounds(lower.removeFromLeft(c->getName() == "zaoYinMen" ? zaoYinMenWidth : cw).reduced(2));
     }
     progressDot.setBounds(getWidth() - 19, getHeight() - 43, 18, 26);
+    openingBar.setBounds(status.getBounds().withHeight(6).withY(status.getBottom() - 3).withTrimmedRight(110));
     cancel.setBounds(std::max(0, accept.getX() - 200), accept.getY(), 80, accept.getHeight());
     showFile.setBounds(std::max(0, getWidth() - 510), getHeight() - 45, 126, 27);
     if (menu)

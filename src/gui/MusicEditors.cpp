@@ -120,9 +120,12 @@ Audition listenGroup(const EditorContext &ctx, const Review &r, const String &na
         auto copy = r;
         for (auto &t : copy.tracks) {
             t.plan = t.plan.clone();
-            if (!aligned)
-                if (auto v = value(t.plan["duiQi"]); v.isObject())
-                    put(v, "enabled", false);
+            if (!aligned) {
+                if (auto v = value(t.plan["duiQi"]); v.isObject()) put(v, "enabled", false);
+                auto polarity = t.plan["invertTrack"];
+                if (polarity.isObject() && !polarity["user"].hasProperty("enabled"))
+                    { auto v = value(polarity); put(v, "enabled", false); }
+            }
         }
         auto &bus = aligned ? out.after : out.before;
         std::set<String> members, rendered;
@@ -142,6 +145,7 @@ Audition listenGroup(const EditorContext &ctx, const Review &r, const String &na
                     double sr = 0;
                     auto audio = readAudio(ctx.session.trackRoot.getChildFile(t.sourceName()), sr);
                     audio = resample(audio, sr, out.rate);
+                    applyTrackPolarity(audio, t);
                     auto v = value(t.plan["duiQi"]);
                     if (aligned && enabled(t.plan["duiQi"])) {
                         if (v["vocal"])
@@ -154,7 +158,8 @@ Audition listenGroup(const EditorContext &ctx, const Review &r, const String &na
             }
     }
     if (!out.before.empty() && !out.after.empty()) {
-        double a = measure(out.before, out.rate).integrated, b = measure(out.after, out.rate).integrated;
+        out.matchBefore = true;
+        double a = measure(out.before, out.rate, false).integrated, b = measure(out.after, out.rate, false).integrated;
         if (a > silenceDb && b > silenceDb)
             out.yinLiangPiPeiGain = std::pow(10., std::clamp(a - b, -18., 18.) / 20);
     }

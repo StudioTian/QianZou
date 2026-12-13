@@ -169,11 +169,25 @@ void insertCopies(Review &r, const var &state) {
                 }
                 put(bleed,"enabled",(bool)bleed["sessionOn"] && (bool)bleed["offered"] && (bool)bleed["enabled"]);
             }
+            if (!c.fxCopy) {
+                for (auto k : {"dc", "invertTrack"}) {
+                    auto op = copyObject(primary.plan[k]);
+                    auto basis = value(rec["plan"][k]);
+                    if (!basis.isObject()) basis = op["proposed"];
+                    auto v = copyObject(basis);
+                    overlayProperties(v, entry[k]);
+                    put(op, "proposed", basis);
+                    put(op, "value", v);
+                    put(op, "user", entry[k]);
+                    put(c.plan, k, op);
+                }
+            }
             put(c.plan, "copyChannels", c.stereoCopy ? 2 : 1);
             String base = primary.output.isNotEmpty() ? primary.output : rec["base"].toString();
             if (base.isEmpty())
                 base = autoName(primary.name, primary.classification);
-            String preferred = entry["handName"].toString().trim();
+            c.handName = entry["handName"].toString().trim();
+            String preferred = c.handName;
             if (preferred.isEmpty())
                 preferred = base + "_" + c.copyTag;
             preferred = safeName(preferred);

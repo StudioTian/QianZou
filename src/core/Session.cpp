@@ -165,7 +165,8 @@ double correlation(const var &a, const var &b) {
     return norm ? juce::jlimit(-1., 1., (xy - x * y / n) / norm) : 0;
 }
 } // namespace
-Review review(const Session &s, const std::map<String, var> &results, const Aliases &aliases, const var &state) {
+Review review(const Session &s, const std::map<String, var> &results, const Aliases &aliases, const var &state,
+              const ItemProgress &classified) {
     using W = Warning;
     Review out;
     std::map<String, String> originals;
@@ -178,9 +179,11 @@ Review review(const Session &s, const std::map<String, var> &results, const Alia
         auto &t = out.tracks.emplace_back();
         t.name = name;
         t.data = it->second;
+        if (classified) classified((int)out.tracks.size()-1, (int)results.size(), name);
         t.classification = classify(name, aliases);
         auto saved = state.getProperty(juce::Identifier(name), {});
         if (int id = findType(saved["type"].toString()); id >= 0) {
+            t.learnableType = t.classification.type != id;
             auto version = saved["version"].toString();
             t.classification = {id, types()[id].versions.contains(version) ? version : String{}, "Set by hand", 1};
         }
@@ -293,54 +296,76 @@ AnalysisJob::AnalysisJob(Session source, Settings settings, var state) : session
     since = juce::Time::getMillisecondCounterHiRes();
     worker = std::thread([this, settings = std::move(settings), state = std::move(state)] {
         auto cancel = [this] { return stopping.load(); };
-        auto step = [&](int next) {
+        auto report = [&](AnalysisStage stage, int done, int total, const String &name) {
             std::lock_guard lock(mutex);
-            const auto now = juce::Time::getMillisecondCounterHiRes();
-            status.seconds[status.step] += (now - since) / 1000;
-            since = now;
-            status.step = next;
-            status.current.clear();
+            if (stage != status.step) {
+                const auto now = juce::Time::getMillisecondCounterHiRes();
+                status.seconds[status.step] += (now - since) / 1000;
+                since = now;
+                status.step = stage;
+            }
+            status.finished = status.completed[stage] = done;
+            status.total = status.totals[stage] = total;
+            status.current = name;
         };
-        auto p = prepare(session, settings, cancel);
+        auto p = prepare(session, settings, cancel, nullptr, [&](int done, int total, const String &name) {
+            report(extracting, done, total, name);
+        });
         if (p.wasOk() && !cancel()) {
-            step(1);
             juce::ThreadPool pool(juce::jlimit(1, 4, juce::SystemStats::getNumCpus()));
             std::vector<String> names;
             for (auto name : session.tracks)
                 if (!session.unreadable.count(name)) names.push_back(name);
-            {
-                std::lock_guard lock(mutex);
-                status.total = (int)names.size();
-            }
-            auto model=Yamnet::installed(settings);
-            std::latch pending(names.size());
-            for (auto name : names)
-                pool.addJob([&, name] {
-                    if (!cancel()) {
+            auto run = [&](AnalysisStage stage, auto work) {
+                report(stage, 0, (int)names.size(), {});
+                std::latch pending(names.size());
+                for (const auto &name : names)
+                    pool.addJob([&, name] {
+                        auto finished = juce::ScopeGuard([&] { pending.count_down(); });
+                        if (cancel()) return;
                         {
                             std::lock_guard lock(mutex);
                             status.current = name;
                         }
-                        auto data = analyse(session.trackRoot.getChildFile(name), settings.cache, cancel);
-                        if (!model->layers.empty() && data.isObject() && !data.hasProperty("error"))
-                            put(data,"heard",soundAnalysis(session.trackRoot.getChildFile(name),settings.cache,*model,cancel));
+                        try {
+                            work(name);
+                        } catch (const std::exception &exception) {
+                            std::lock_guard lock(mutex);
+                            p = juce::Result::fail(String::fromUTF8(exception.what()));
+                        }
                         std::lock_guard lock(mutex);
-                        if (data.hasProperty("error")) {
-                            if (!cancel()) session.unreadable[name] = data["error"].toString();
-                        } else
-                            measurements.emplace(name, std::move(data));
-                        ++status.finished;
+                        status.completed[stage] = ++status.finished;
+                    });
+                pending.wait();
+            };
+            run(measuring, [&](const String &name) {
+                auto d = analyse(session.trackRoot.getChildFile(name), settings.cache, cancel);
+                std::lock_guard lock(mutex);
+                if (d.hasProperty("error")) {
+                    if (!cancel()) session.unreadable[name] = d["error"].toString();
+                } else measurements.emplace(name, std::move(d));
+            });
+            if (!cancel() && p.wasOk()) {
+                std::erase_if(names, [&](const String &name) { return !measurements.count(name); });
+                auto model = Yamnet::installed(settings);
+                if (!model->layers.empty())
+                    run(instruments, [&](const String &name) {
+                        auto heard = soundAnalysis(session.trackRoot.getChildFile(name), settings.cache, *model, cancel);
+                        std::lock_guard lock(mutex);
+                        put(measurements.at(name), "heard", heard);
+                    });
+                else report(instruments, 0, (int)names.size(), {});
+                if (!cancel() && p.wasOk()) {
+                    try {
+                        ItemProgress classified;
+                        if (model->layers.empty())
+                            classified = [&](int done, int total, const String &name) { report(instruments, done, total, name); };
+                        result = review(session, measurements, settings.aliases, state, classified);
+                        report(instruments, (int)names.size(), (int)names.size(), {});
+                        analyseMusic(session, result, settings, state, cancel, false, report);
+                    } catch (const std::exception &exception) {
+                        p = juce::Result::fail(String::fromUTF8(exception.what()));
                     }
-                    pending.count_down();
-                });
-            pending.wait();
-            if (!cancel()) {
-                step(2);
-                try {
-                    result = review(session, measurements, settings.aliases, state);
-                    analyseMusic(session, result, settings, state, cancel);
-                } catch (const std::exception &exception) {
-                    p = juce::Result::fail(String::fromUTF8(exception.what()));
                 }
             }
         }
@@ -350,6 +375,10 @@ AnalysisJob::AnalysisJob(Session source, Settings settings, var state) : session
         status.cancelled = cancel();
         status.done = true;
     });
+}
+void AnalysisJob::cancel() {
+    std::lock_guard lock(mutex);
+    if (status.canCancel()) stopping = true;
 }
 AnalysisJob::~AnalysisJob() {
     cancel();

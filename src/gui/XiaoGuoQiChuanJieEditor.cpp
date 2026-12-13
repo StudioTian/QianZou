@@ -764,11 +764,18 @@ class Chains final : public EditorPanel, private juce::Timer {
                 auto a=processXiaoGuoQiChuanJie(p->before,p->rate,c);if(a.notice.isNotEmpty())throw std::runtime_error(a.notice.toStdString());
                 if(sat){put(e,"bank","B");auto b=processXiaoGuoQiChuanJie(p->after,p->rate,c);
                     if(b.notice.isNotEmpty())throw std::runtime_error(b.notice.toStdString());}else p->after=p->before;
-                auto loud=[&](const Audio& x){auto m=qianzou::measure(x,p->rate);return m.integrated>-100.?m.integrated:m.rms;};
-                auto first=loud(p->before);
-                p->yinLiangPiPeiGain=std::pow(10.,std::clamp(first-loud(p->after),-36.,36.)/20.);
-                if(matched){auto trim=std::pow(10.,std::clamp(loud(*input)-first,-36.,36.)/20.);
-                    for(auto* a:{&p->before,&p->after})for(auto& lane:*a)for(auto& x:lane)x*=trim;}
+                if (matched) {
+                    auto loud = [&](const Audio &audio) { return qianzou::measure(audio, p->rate, false).integrated; };
+                    auto first = loud(p->before), second = loud(p->after), original = loud(*input);
+                    if (first > silenceDb && second > silenceDb)
+                        p->yinLiangPiPeiGain = std::pow(10., std::clamp(first - second, -36., 36.) / 20.);
+                    if (first > silenceDb && original > silenceDb) {
+                        auto trim = std::pow(10., std::clamp(original - first, -36., 36.) / 20.);
+                        for (auto *bank : {&p->before, &p->after})
+                            for (auto &lane : *bank)
+                                for (auto &x : lane) x *= trim;
+                    }
+                }
             }
             return p;
         });

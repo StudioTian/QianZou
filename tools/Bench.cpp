@@ -146,7 +146,9 @@ var benchmark(const Options &o, int run) {
         auto label = warm ? "Analysis WARM" : "Analysis COLD";
         stages.push_back({label, secondsSince(start)});
         // The job times review/applyPlans/nameOutputs and musical analysis together.
-        stages.push_back({warm ? "  Plan + music (WARM)" : "  Plan + music (COLD)", p.seconds[2], label});
+        double planSeconds = 0.;
+        for (int i = instruments; i < stageCount; ++i) planSeconds += p.seconds[i];
+        stages.push_back({warm ? "  Plan + music (WARM)" : "  Plan + music (COLD)", planSeconds, label});
         if (!warm)
             for (const auto &[name, data] : job.measurements) {
                 audioSeconds += static_cast<double>(data["samples"]) / static_cast<double>(data["rate"]);

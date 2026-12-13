@@ -14,6 +14,9 @@ using juce::StringArray;
 using juce::var;
 using Aliases = std::map<String, String>;
 using Cancel = std::function<bool()>;
+using ItemProgress = std::function<void(int, int, const String &)>;
+enum AnalysisStage { extracting, measuring, instruments, vocals, relations, alignment, planningTracks, stageCount };
+using StageProgress = std::function<void(AnalysisStage, int, int, const String &)>;
 inline String operator""_js(const char *text, std::size_t) { return String(juce::CharPointer_UTF8(text)); }
 // Early builds persisted UTF-8 bytes as individual characters in type names and warning keys.
 inline String legacyLabel(const String &label) { return String(juce::CharPointer_ASCII(label.toRawUTF8())); }
@@ -61,7 +64,8 @@ struct Session {
 };
 std::vector<Session> scanLibrary(const File &, const Settings &, const Cancel &cancel = {});
 // With pendingExtraction, only list files and report missing archive members. Audio is opened during Analyze.
-juce::Result prepare(Session &, const Settings &, const Cancel &cancel = {}, StringArray *pendingExtraction = nullptr);
+juce::Result prepare(Session &, const Settings &, const Cancel &cancel = {}, StringArray *pendingExtraction = nullptr,
+                     const ItemProgress &extracted = {});
 
 struct Type {
     String name, family, words;
@@ -96,12 +100,12 @@ struct Track {
     Classification classification;
     std::vector<Warning> warnings;
     bool enabled = true, hunYinQi = false, hidden = false, removed = false;
-    int outputNumber = 0;
-    String output, partner;
+    int outputNumber = 0, stripClips = -1;
+    String output, handName, partner;
     String joinedTo, sourceGroup;
     var plan;
     String parent, copyTag, heardVersion;
-    bool fxCopy=false, stereoCopy=false;
+    bool fxCopy=false, stereoCopy=false, learnableType=false;
     String sourceName() const { return parent.isEmpty() ? name : parent; }
 };
 String microphoneGroup(const Track&);
@@ -110,7 +114,8 @@ struct Review {
     var mix, music, cuHun;
     std::vector<Warning> warnings;
 };
-Review review(const Session &, const std::map<String, var> &, const Aliases &, const var &state);
+Review review(const Session &, const std::map<String, var> &, const Aliases &, const var &state,
+              const ItemProgress &classified = {});
 File stateFile(const Settings &, const Session &);
 bool saveState(const File&,const var&);
 var readState(const Settings &, const Session &);
@@ -121,7 +126,9 @@ bool saveDecisions(const File &stateFile, var &state, const String &track,
 
 struct Progress {
     int step = 0, finished = 0, total = 0;
-    std::array<double, 3> seconds{};
+    std::array<double, stageCount> seconds{};
+    std::array<int, stageCount> completed{}, totals{};
+    bool canCancel() const { return !done && step < planningTracks; }
     String current, error;
     bool done = false, cancelled = false;
 };
@@ -129,7 +136,7 @@ class AnalysisJob {
   public:
     AnalysisJob(Session, Settings, var state);
     ~AnalysisJob();
-    void cancel() { stopping = true; }
+    void cancel();
     Progress progress() const;
     // Results become immutable when progress().done is true.
     Session session;

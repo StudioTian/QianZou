@@ -20,11 +20,12 @@ bool musicInputsChanged(const Session &, const Review &);
 String documentText(const File &);
 var parseNotes(String);
 var musicalDecisions(const var &analysis, const var &state);
+String keyLetters(String key);
 var detectPulse(const std::vector<double> &onsets, double hop);
 String musicalKey(const std::array<double, 12> &chroma, const std::array<double, 12> &bass, double &confidence);
 var findSections(const std::vector<std::vector<double>> &features, double hop, BeatGrid);
 bool analyseMusic(Session &, Review &, const Settings &, const var &state, const Cancel &cancel = {},
-                  bool cacheOnly = false);
+                  bool cacheOnly = false, const StageProgress &progress = {});
 var measureDuiQi(const std::vector<double> &reference, const std::vector<double> &mic, double rate,
                      bool rotate);
 void applyMicDuiQi(Audio &, double rate, const var &parameters);

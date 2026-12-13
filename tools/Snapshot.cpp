@@ -97,7 +97,8 @@ class SnapshotCapture final : private juce::Timer {
     std::unique_ptr<WarningsTable> warnings;
     std::unique_ptr<EditorPanel> editor;
     int pageIndex = 0;
-    std::unique_ptr<HunYinQiPanel> mix;bool capturedMix=false;
+    std::unique_ptr<HunYinQiPanel> mix;
+    bool capturedMix = false, capturedMixLoading = false, changedStretch = false;
     std::vector<int> mainZaoYinMenDials;
     double lastProgress = juce::Time::getMillisecondCounterHiRes();
     String error;
@@ -280,6 +281,9 @@ class SnapshotCapture final : private juce::Timer {
             stage = Stage::info;
             break;
         case Stage::info:
+            if (w.stripCounts.valid() || w.stripRevision != w.revision) return;
+            require(std::any_of(w.opened.result.tracks.begin(), w.opened.result.tracks.end(),
+                                [](const Track &t) { return t.stripClips > 0; }), "Missing measured Strip clip counts");
             capture(w, output.getChildFile("03_main_ink.png"));
             for(auto [theme,file]:{std::pair{"Air","29_main_air.png"},{"Graphite","30_main_graphite.png"}}){
                 w.setTheme(String(theme));capture(w,output.getChildFile(file));
@@ -344,6 +348,22 @@ class SnapshotCapture final : private juce::Timer {
                 require(painted(painted, w.table), "EQ Tone value missing from track table");
             }
             capture(w, output.getChildFile("18_main_tempo_key.png"));
+            {
+                auto &list = *dynamic_cast<juce::TableListBox *>(w.table.getChildComponent(0));
+                auto &head = list.getHeader();
+                std::vector<int> visible;
+                for (const auto &c : columns) {
+                    if (head.isColumnVisible(c.id)) visible.push_back(c.id);
+                    head.setColumnVisible(c.id, c.id == filename || c.id == channels || c.id == level ||
+                                                c.id == ui::warnings || c.id >= gain);
+                }
+                list.updateContent();
+                w.inspector.setInfo(true);
+                capture(w, output.getChildFile("39_process_columns_info.png"));
+                for (const auto &c : columns)
+                    head.setColumnVisible(c.id, std::find(visible.begin(), visible.end(), c.id) != visible.end());
+                w.inspector.setInfo(false);
+            }
             w.rebuild("SN Top.wav");
             mainZaoYinMenDials = capture(w, output.getChildFile("08_main_process_m2.png"));
             require(mainZaoYinMenDials.size() == 5 && *std::min_element(mainZaoYinMenDials.begin(), mainZaoYinMenDials.end()) >= 80,
@@ -504,13 +524,21 @@ class SnapshotCapture final : private juce::Timer {
                 mix->setSize(width, height);
                 return;
             }
-            if (mix->preparing())
+            if (mix->preparing()) {
+                require(!mix->play.isEnabled() && mix->openingBar.isVisible(), "First mixer opening must show loading and withhold playback");
+                if (!capturedMixLoading) {
+                    capture(*mix, output.getChildFile("40_mixer_first_open.png"));
+                    capturedMixLoading = true;
+                }
                 return;
+            }
+            require(capturedMixLoading && mix->desk.started, "First mixer stretch requires starting faders");
             require(mix->desk.channels.size() >= 10, "Missing Mixer channels");
-            if (!capturedMix && mix->generation == 1 && !mix->filling()) {
+            if (!changedStretch && !mix->filling()) {
+                changedStretch = true;
                 mix->desk.stretch = clampStretch({1., 6.}, mix->desk.duration);
                 mix->request();
-                return;
+                mix->timerCallback();
             }
             if (!capturedMix && mix->filling()) {
                 require(mix->progressDot.isVisible() && mix->desk.primary >= 0,

@@ -218,13 +218,22 @@ inline StringArray learnableWords(const String &name) {
         if (!token.containsOnly("0123456789")) words.addIfNotAlreadyThere(token);
     return words;
 }
+inline const Warning *channelProposal(const Track &t) {
+    if (t.parent.isEmpty())
+        for (auto &w : t.warnings)
+            if (w.name == "Fake stereo" || w.name == "Near mono" || w.name == "L/R pair") return &w;
+    return nullptr;
+}
+inline String channelActionLabel(const Track &t, const Warning &w) {
+    if (w.name != "L/R pair") return "→ MONO"_js;
+    auto words = tokens(t.name);
+    return t.joinedTo.isNotEmpty() || words.contains("right") || words.contains("r")
+               ? "→ R of the pair"_js : "L+R → STEREO"_js;
+}
 inline String channelsLabel(const Track &t) {
     if(t.parent.isNotEmpty())return t.stereoCopy?"STEREO":"MONO";
-    for (auto &w : t.warnings)
-        if (w.checked) {
-            if (w.name == "Fake stereo" || w.name == "Near mono") return "→ MONO"_js;
-            if (w.name == "L/R pair") return "L+R → STEREO"_js;
-        }
+    if (auto *proposal = channelProposal(t); proposal && proposal->checked)
+        return channelActionLabel(t, *proposal);
     auto n = (int)t.data["channels"];
     return n == 1 ? String("MONO") : n == 2 ? String("STEREO") : String(n) + " CH";
 }
@@ -255,10 +264,27 @@ inline std::vector<WarningRow> warningRows(const Review &r) {
     std::vector<WarningRow> rows;
     for (auto &w : r.warnings)
         rows.push_back({{}, "Session", w});
-    for (auto &t : r.tracks)
-        if (!t.removed)
-            for (auto &w : t.warnings)
-                rows.push_back({t.name, t.classification.label(), w});
+    std::map<String, StringArray> groups;
+    for (const auto &t : r.tracks)
+        if (!t.removed && t.parent.isEmpty()) groups[t.sourceGroup].add(t.name);
+    for (const auto &t : r.tracks) {
+        if (t.removed || t.parent.isNotEmpty()) continue;
+        auto add = [&](Warning w) { rows.push_back({t.name, t.classification.label(), std::move(w)}); };
+        for (const auto &w : t.warnings)
+            if (w.name == "Duplicate" || w.name == "L/R pair" || w.name == "L/R level") add(w);
+        const auto &members = groups[t.sourceGroup];
+        if (members.size() > 1 && members[0] == t.name && t.partner.isEmpty())
+            add({"Linked source", "Information", members.joinIntoString(", "), Warning::grey});
+        if (t.learnableType && !learnableWords(t.name).isEmpty())
+            add({"Learnable rule", "Information", t.classification.label() + " · "_js + learnableWords(t.name).joinIntoString(", "), Warning::grey});
+    }
+    auto notes = r.music["notes"];
+    for (int i = 0; i < notes["excludeTracks"].size(); ++i)
+        rows.push_back({{}, "Session", {"Notes", "Leave out", notes["excludeTracks"][i].toString(), Warning::amber}});
+    for (auto field : {"goodTake", "excludeTake"})
+        if (notes.hasProperty(field))
+            rows.push_back({{}, "Session", {"Notes", String(field) == "goodTake" ? "Good take" : "Exclude take",
+                                            notes[field].toString(), Warning::grey}});
     return rows;
 }
 inline double spectrumX(double hz) { return std::log2(hz / 20.) / std::log2(1000.); }

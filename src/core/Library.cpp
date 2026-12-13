@@ -292,7 +292,8 @@ std::vector<Session> scanLibrary(const File &root, const Settings &s, const Canc
     std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) { return a.source < b.source; });
     return result;
 }
-juce::Result prepare(Session &session, const Settings &settings, const Cancel &cancel, StringArray *pendingExtraction) {
+juce::Result prepare(Session &session, const Settings &settings, const Cancel &cancel, StringArray *pendingExtraction,
+                     const ItemProgress &extracted) {
     using juce::Result;
     if (pendingExtraction) pendingExtraction->clear();
     if (!session.source.exists()) return Result::fail("Session source is missing");
@@ -359,11 +360,15 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
                 return Result::fail("Incomplete extraction: " + m.name);
             return Result::ok();
         };
+        int finished = 0;
         for (const auto &m : list) {
+            if (extracted) extracted(finished, (int)list.size(), m.name);
             record(session, m.name);
             auto status = extract(m);
             if (cancel && cancel()) return Result::fail("Cancelled");
             if (status.failed()) session.unreadable[m.name] = status.getErrorMessage();
+            ++finished;
+            if (extracted) extracted(finished, (int)list.size(), m.name);
         }
     } else {
         session.trackRoot = session.source;

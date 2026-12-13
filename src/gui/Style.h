@@ -119,7 +119,7 @@ class Style final : public juce::LookAndFeel_V4 {
         LookAndFeel_V4::drawTableHeaderColumn(g,h,{},id,w,height,over,down,flags);
         g.setFont(font(12,true));
         g.setColour(h.findColour(juce::TableHeaderComponent::textColourId));
-        g.drawFittedText(displayText(text),5,0,w-10,height,Justification::centredLeft,1);
+        g.drawFittedText(h.getProperties()["englishTitles"] ? text : displayText(text),5,0,w-10,height,Justification::centredLeft,1);
     }
     void drawPopupMenuItem(Graphics& g,const Rectangle<int>& area,bool sep,bool enabled,bool over,bool tick,bool sub,const String& text,const String& shortcut,const juce::Drawable* icon,const Colour* colour)override{
         LookAndFeel_V4::drawPopupMenuItem(g,area,sep,enabled,over,tick,sub,displayText(text),shortcut,icon,colour);

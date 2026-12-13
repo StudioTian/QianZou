@@ -55,13 +55,21 @@ class Workbench final : public juce::Component, private juce::Timer {
     struct TempoLabel final : juce::Label {
         std::function<void()> menu;
         void mouseDown(const juce::MouseEvent &e) override {
-            if (e.mods.isPopupMenu() && menu)
+            if (menu)
                 menu();
             else
                 juce::Label::mouseDown(e);
         }
-    } tempo;
-    juce::Label key, headerSummary, preset, summary;
+        bool keyPressed(const juce::KeyPress &k) override {
+            if (menu && (k == juce::KeyPress::returnKey || k == juce::KeyPress::spaceKey)) {
+                menu();
+                return true;
+            }
+            return juce::Label::keyPressed(k);
+        }
+    } tempo, key;
+    void setTiming(bool isTempo, String source, var setting = {});
+    juce::Label headerSummary, preset, summary;
     juce::Label cardTitle, cardMessage;
     juce::TextEditor files;
     juce::TextButton cardAction, cardSecond;
@@ -72,6 +80,8 @@ class Workbench final : public juce::Component, private juce::Timer {
     std::unique_ptr<EditorWindow> editor;
     std::future<std::pair<Review,var>> planning;
     std::future<Audition> audition;
+    std::future<std::map<String, int>> stripCounts;
+    std::optional<unsigned> stripRevision;
     std::function<void()> pendingAudition;
     std::future<RenderResult> exporting;
     std::atomic<double> renderProgress{};

@@ -8,6 +8,10 @@
 namespace qianzou::ui {
 inline String processKey(int id) {
     switch (id) {
+    case dc: return "dc";
+    case hum: return "hum";
+    case polarity: return "invertTrack";
+    case tiaoPingQi: return "tiaoPingQi";
     case chain:return "xiaoGuoQiChuanJie";
     case dengHuaQi: return "dengHuaQi";
     case xiaoFengQi: return "xiaoFengQi";
@@ -27,6 +31,43 @@ inline String processKey(int id) {
         return {};
     }
 }
+inline bool hasColumnEditor(int id) {
+    return id == dengHuaQi || id == quChuJingYin || id == xiaoFengQi || id == tiaoPingQi ||
+           id == duiQi || id == chain || id == output;
+}
+enum class ProcessState { unavailable, off, applied, edited };
+inline ProcessState processState(const Track &t, int id) {
+    auto key = processKey(id);
+    if (key.isEmpty() || (t.fxCopy && id != chain) || (t.parent.isNotEmpty() && id == duiQi))
+        return ProcessState::unavailable;
+    auto op = t.plan[juce::Identifier(key)], v = value(op);
+    if (!op.isObject()) return ProcessState::unavailable;
+    bool applicable = enabled(op) || (bool)v["offered"];
+    if (id == dc) applicable = warningOf(t, "DC") || (t.parent.isNotEmpty() && (bool)v["offered"]);
+    if (id == hum) applicable = (int)v["hz"] > 0;
+    if (id == chain) applicable = v["plugins"].size() > 0;
+    if (id == quChuJingYin && t.joinedTo.isNotEmpty()) applicable = false;
+    if (!applicable) return ProcessState::unavailable;
+    if (!enabled(op)) return ProcessState::off;
+    if (auto *user = op["user"].getDynamicObject())
+        for (auto &p : user->getProperties()) {
+            auto proposed = op["proposed"][p.name], actual = v[p.name];
+            bool numeric = (proposed.isInt() || proposed.isDouble() || proposed.isInt64()) &&
+                           (actual.isInt() || actual.isDouble() || actual.isInt64());
+            if (p.name != juce::Identifier("enabled") &&
+                !(numeric ? (double)proposed == (double)actual : sameDecision(proposed, actual)))
+                return ProcessState::edited;
+        }
+    return ProcessState::applied;
+}
+inline String levelUnit(const Track &t) {
+    auto mode = value(t.plan["gain"])["measure"].toString();
+    return mode == "LUFS" ? "LUFS" : mode == "PEAK" ? "TP" : "RMS";
+}
+inline double measuredLevel(const Track &t) {
+    auto unit = levelUnit(t);
+    return t.data[unit == "LUFS" ? "lufs" : unit == "TP" ? "truePeak" : "rms"];
+}
 inline double estimatedGain(const Track &t, double maxBoost) {
     auto op = t.plan["gain"], v = value(op);
     auto mode = v["measure"].toString();
@@ -43,6 +84,40 @@ inline double estimatedOutput(const Track &t, double maxBoost) {
                                            : "rms"] +
            estimatedGain(t, maxBoost);
 }
+struct OutReading {
+    double level;
+    String reason;
+};
+inline OutReading outReading(const Track &t, const Review &review, double maxBoost) {
+    auto op = t.plan["gain"], v = value(op);
+    double measured = measuredLevel(t), ceiling = double(v["ceiling"]) - double(t.data["truePeak"]);
+    double target = v["target"];
+    if (!enabled(op) || v["measure"] == "Off") return {estimatedOutput(t, maxBoost), {}};
+    auto fx = t.plan["xiaoGuoQiChuanJie"];
+    if (enabled(fx) && value(fx)["plugins"].size()) return {target, {}};
+    double gain = std::min(maxBoost, target - measured);
+    auto link = gainLink(t);
+    bool shared = false;
+    if (link.isNotEmpty()) {
+        bool first = true;
+        for (const auto &mic : review.tracks) {
+            if (!mic.enabled || mic.removed || mic.joinedTo.isNotEmpty() || mic.sourceGroup != t.sourceGroup || gainLink(mic) != link)
+                continue;
+            double limit = double(value(mic.plan["gain"])["ceiling"]) - double(mic.data["truePeak"]);
+            double reference = first ? estimatedGain(mic, maxBoost) : std::min(gain, limit);
+            if (mic.name != t.name && reference < gain) shared = true;
+            gain = reference;
+            first = false;
+        }
+    }
+    double out = measured <= silenceDb ? silenceDb : measured + std::min(gain, ceiling);
+    String reason;
+    if (out < target - .05)
+        reason = measured <= silenceDb ? "No measurable signal" : ceiling <= gain ? "Limited by the peak ceiling"
+                     : shared ? "Shared gain of the source microphones" : "Limited by maximum boost";
+    return {out, reason};
+}
+
 inline bool editedFx(const var &op) {
     if (auto *u = op["user"].getDynamicObject())
         for (auto &p : u->getProperties())
@@ -63,7 +138,11 @@ inline String opText(const String &key, const var &op, const Track &t, double ma
     if (key == "zaoYinMen")
         return unitLabel(0. - double(v["range"]), " dB") + ((bool)v["sc"] ? " · SC"_js : String{});
     if (key == "quChuJingYin")
-        return v["preset"].toString();
+        return t.stripClips == -2 ? displayText("Unavailable") : t.stripClips < 0 ? "…"_js
+            : displayMessage(t.stripClips == 1 ? "{0} clip" : "{0} clips", {String(t.stripClips)});
+    if (key == "invertTrack") return "Ø"_js;
+    if (key == "dc") return "DC";
+    if (key == "tiaoPingQi") return (double)op["movement"] < .05 ? String("0 dB") : "±"_js + String((double)op["movement"], 1) + " dB";
     return unitLabel(v["hz"], " Hz");
 }
 class ProposalKnob final : public juce::Slider {

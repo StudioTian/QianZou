@@ -380,6 +380,7 @@ void nameOutputs(Review &review, const Session &session, const var &state) {
     std::set<String> used;
     int n = 0;
     for (auto &t : review.tracks) {
+        t.handName = state.getProperty(t.name, {})["handName"].toString().trim();
         t.output.clear();
         t.outputNumber = 0;
         if (!stems.count(t.name))
@@ -423,7 +424,7 @@ void nameOutputs(Review &review, const Session &session, const var &state) {
             }
             result += format[i];
         }
-        auto hand = state[juce::Identifier(t.name)]["handName"].toString().trim();
+        auto &hand = t.handName;
         result =
             result.replace("_-", "-").replace("-_", "_").replace("__", "_").replace("  ", " ").trimCharactersAtEnd(
                 " _-");
@@ -434,7 +435,7 @@ void nameOutputs(Review &review, const Session &session, const var &state) {
         t.output = unique;
     }
 }
-void applyPlans(Review &r, const Session &session, const var &state) {
+void applyPlans(Review &r, const Session &session, const var &state, const ItemProgress &progress) {
     std::erase_if(r.tracks, [](const Track& t){return t.parent.isNotEmpty();});
     r.mix = state["hunYinQi"];r.cuHun=state["cuHun"];
     r.music = musicalDecisions(session.musicalAnalysis, state);
@@ -490,7 +491,9 @@ void applyPlans(Review &r, const Session &session, const var &state) {
         if (!added)
             it->second = std::min(it->second, hz);
     }
+    int planned = 0;
     for (auto &t : r.tracks) {
+        if (progress) progress(planned++, (int)r.tracks.size(), t.name);
         auto &kind = types()[t.classification.type];
         auto name = kind.name;
         auto entry = state[juce::Identifier(t.name)], type = preset["types"][juce::Identifier(name)].clone();
@@ -601,7 +604,7 @@ void applyPlans(Review &r, const Session &session, const var &state) {
         propose(t, "quChuJingYin", quChuJingYin, "Active for " + String(activity, 1) + "% of the recording.", type, entry);
         bool dc = std::any_of(t.warnings.begin(), t.warnings.end(),
                               [](const auto &w) { return w.name == "DC" && (!w.selectable || w.checked); });
-        propose(t, "dc", props({{"enabled", !raw && dc}, {"offered", true}}),
+        propose(t, "dc", props({{"enabled", !raw && dc}, {"offered", dc}}),
                 "Channel means: " + juce::JSON::toString(d["dc"], true), type, entry);
         propose(t, "hum", props({{"enabled", checked(t, "Hum")}, {"hz", d["humHz"]}}),
                 "Mains " + d["humHz"].toString() + " Hz at " + d["humDb"].toString() + " dB.", type, entry);
@@ -653,6 +656,7 @@ void applyPlans(Review &r, const Session &session, const var &state) {
         for (auto stage : processingPath)
             if (stage.bypassed)
                 propose(t, stage.key, props({{"enabled", false}}), "Pass-through in M2.", {}, {});
+
         propose(t, "polarity", props({{"enabled", checked(t, "OUT Ø"_js)}}),
                 "Stereo correlation " + String((double)d["correlation"], 3), {}, {});
         propose(t, "mono", props({{"enabled", checked(t, "Fake stereo") || checked(t, "Near mono")}}),
@@ -664,7 +668,25 @@ void applyPlans(Review &r, const Session &session, const var &state) {
         propose(t, "ultrasonic", props({{"enabled", true}, {"hz", 20000}}),
                 "Low-pass transition above 20 kHz.", {}, {});
     }
+    if (progress) progress(planned, planned, {});
     planDuiQi(r, session, state, raw);
+    for (auto &t : r.tracks) {
+        std::erase_if(t.warnings, [](const Warning &w) { return w.name == "Align" || w.name == "Polarity"; });
+        auto op = t.plan["duiQi"], proposal = op["proposed"], applied = value(op);
+        bool timing = std::abs((double)proposal["ms"]) > .01 || std::abs((double)applied["ms"]) > .01 ||
+                      applied["map"].size() > 0;
+        if (timing)
+            t.warnings.push_back({"Align", "Align", op["reason"].toString(), Warning::amber, false, enabled(op)});
+        bool alignedInversion = enabled(op) && (bool)applied["invert"];
+        propose(t, "invertTrack", props({{"enabled", alignedInversion}, {"offered", true}}),
+                "Invert track polarity", {}, state.getProperty(t.name, {}));
+        bool inverted = enabled(t.plan["invertTrack"]);
+        if ((bool)proposal["invert"] || (bool)applied["invert"] || inverted)
+            t.warnings.push_back({"Polarity", "Invert track polarity", inverted ? t.plan["invertTrack"]["reason"].toString() : op["reason"].toString(),
+                                  Warning::amber, false, inverted});
+        for (auto &w : t.warnings)
+            if (w.name == "DC") w.checked = enabled(t.plan["dc"]);
+    }
     auto closeDrum=[](const Track& t) {
         return StringArray{"Kick","Snare","Tom"}.contains(types()[t.classification.type].name) && !t.removed;
     };
@@ -706,7 +728,7 @@ void applyPlans(Review &r, const Session &session, const var &state) {
             // Reject unrelated hits: repeated reference-dominant bins must agree on pickup level.
             if(spill<.015 || spill>.75 || estimates[estimates.size()*3/4]-estimates[estimates.size()/4]>spill*.85) continue;
             auto corrections=object();
-            for(auto key:{"dc","mono","polarity","hum","duiQi","timelineStart"}) put(corrections,key,mic.plan[key]);
+            for(auto key:{"dc","mono","polarity","invertTrack","hum","duiQi","timelineStart"}) put(corrections,key,mic.plan[key]);
             refs.add(props({{"name",mic.name},{"corrections",corrections},{"spill",spill},{"pcmHash",mic.data["pcmHash"]}}));
             bleedPeak=std::max(bleedPeak,powerDb(spill*spill*refPeak*refPeak));
             double pickup = powerDb(spill*spill*refPeak*refPeak);

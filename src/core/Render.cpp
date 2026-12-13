@@ -56,6 +56,7 @@ bool portableChain(const var &chain) {
         if (double(chain.getProperty("bandDb" + String(i + 1), chain["bands"][i]["db"])) != 0.) return false;
     return mix >= 100.;
 }
+} // namespace
 String gainLink(const Track &t) {
     auto g = value(t.plan["gain"]);
     if (!enabled(t.plan["gain"]) || g["measure"].toString() == "Off")
@@ -69,6 +70,7 @@ String gainLink(const Track &t) {
                 source = std::min(t.name, t.partner);
     return source.isEmpty() ? String{} : source + "|" + g["measure"].toString() + "|" + g["target"].toString();
 }
+namespace {
 String finalGainLink(const Track &t) {
     auto chain = value(t.plan["xiaoGuoQiChuanJie"]);
     if (!(bool)chain["enabled"] || !chain["plugins"].size()) return gainLink(t);
@@ -86,6 +88,19 @@ std::vector<const Track *> copyPeers(const Review &review, const Track &copy) {
         else if (t.enabled && !t.removed && t.joinedTo.isEmpty()) peers.push_back(&t);
     }
     return peers;
+}
+std::vector<Clip> mergeClips(std::vector<Clip> clips) {
+    std::sort(clips.begin(), clips.end(), [](auto &a, auto &b) { return a.start < b.start; });
+    std::vector<Clip> merged;
+    for (auto &c : clips) {
+        if (merged.empty() || c.start > merged.back().end)
+            merged.push_back(c);
+        else if (c.end > merged.back().end) {
+            merged.back().end = c.end;
+            merged.back().fadeOut = c.fadeOut;
+        }
+    }
+    return merged;
 }
 std::vector<Item> processGroup(const Session &session, const Review &review,
                                const std::vector<const Track *> &group, const Settings &settings, double rate,
@@ -112,16 +127,7 @@ std::vector<Item> processGroup(const Session &session, const Review &review,
         auto &p = items.back().p;
         clips.insert(clips.end(), p.clips.begin(), p.clips.end());
     }
-    std::sort(clips.begin(), clips.end(), [](auto &a, auto &b) { return a.start < b.start; });
-    std::vector<Clip> merged;
-    for (auto &c : clips) {
-        if (merged.empty() || c.start > merged.back().end)
-            merged.push_back(c);
-        else if (c.end > merged.back().end) {
-            merged.back().end = c.end;
-            merged.back().fadeOut = c.fadeOut;
-        }
-    }
+    auto merged = mergeClips(std::move(clips));
     for (auto &item : items) {
         check(!cancel || !cancel(), "Cancelled");
         bool quChuJingYin = enabled(item.t->plan["quChuJingYin"]);
@@ -1761,6 +1767,37 @@ Audition preview(const Session &session, const Review &review, const Track &sele
             lane.resize(std::max(lane.size(), out.after.front().size()));
     cropAudition(out, seconds, from, wholeTrack);
     return out;
+}
+std::map<String, int> stripClipCounts(const Session &s, const Review &r, const Settings &prefs, int rate,
+                                      const Cancel &cancel) {
+    std::map<String, std::vector<Clip>> clips;
+    std::map<String, int> counts;
+    if (!rate) rate = mixSampleRate(r);
+    for (const auto &t : r.tracks) {
+        auto op = t.plan["quChuJingYin"];
+        if (t.removed || t.fxCopy || t.joinedTo.isNotEmpty() || !(enabled(op) || (bool)value(op)["offered"])) continue;
+        if (cancel && cancel()) return {};
+        try {
+            auto prepared = prepareAudio(s, t, rate, prefs, false, cancel);
+            clips[t.name] = enabled(op) ? std::move(prepared.clips)
+                                        : quChuJingYinClips(prepared.audio, rate, value(op));
+        } catch (const std::exception &) {
+            if (cancel && cancel()) return {};
+            counts[t.name] = -2;
+        }
+    }
+    for (const auto &t : r.tracks) {
+        if (!clips.count(t.name)) continue;
+        auto combined = clips.at(t.name);
+        auto peers = t.parent.isEmpty() ? groupOf(r, t) : copyPeers(r, t);
+        for (auto *peer : peers)
+            if (peer->name != t.name && enabled(peer->plan["quChuJingYin"]) && clips.count(peer->name)) {
+                const auto &other = clips.at(peer->name);
+                combined.insert(combined.end(), other.begin(), other.end());
+            }
+        counts[t.name] = (int)mergeClips(std::move(combined)).size();
+    }
+    return counts;
 }
 Audio xiaoGuoQiChuanJieListeningSection(const Session& s,const Review& review,const Track& selected,const Settings& prefs,int rate,double seconds,double from){
     const Track* t=&selected;if(selected.joinedTo.isNotEmpty())for(auto& row:review.tracks)if(row.name==selected.joinedTo)t=&row;

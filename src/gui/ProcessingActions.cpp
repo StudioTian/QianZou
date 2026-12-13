@@ -375,6 +375,22 @@ void Workbench::pollProcessing() {
             return std::pair{std::move(r), std::move(s.musicalAnalysis)};
         });
     }
+    if (ready(stripCounts)) {
+        auto counts = stripCounts.get();
+        if (stripRevision == revision && analysed) {
+            for (auto &t : opened.result.tracks)
+                if (auto it = counts.find(t.name); it != counts.end()) t.stripClips = it->second;
+            inspector.select(track(selectedName));
+            table.refreshReadings();
+        }
+    }
+    if (analysed && !busy() && !replanPending && !planning.valid() && !stripCounts.valid() && stripRevision != revision) {
+        stripRevision = revision;
+        stripCounts = std::async(std::launch::async, [this, s = opened.session, r = opened.result, prefs = settings,
+                                  rate = opened.state["sessionOptions"]["render"]["rate"].toString().getIntValue(), version = revision] {
+            return stripClipCounts(s, r, prefs, rate, [this, version] { return stopping || currentPlan != version; });
+        });
+    }
     if (ready(audition)) {
         try {
             auto a = audition.get();

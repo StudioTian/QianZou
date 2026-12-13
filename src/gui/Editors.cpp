@@ -775,6 +775,7 @@ class PresetPanel final : public EditorPanel {
                 b->setEnabled(false);
             }
         yinLiangPiPei.setClickingTogglesState(true);
+        yinLiangPiPei.setToggleState(true, juce::dontSendNotification);
         loop.setClickingTogglesState(true);
         before.onClick = [this] { audition(false); };
         after.onClick = [this] { audition(true); };

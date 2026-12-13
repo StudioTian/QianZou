@@ -21,7 +21,7 @@ Workbench::Workbench(Style &s, Settings prefs)
       fx("FX chains", Tool::xiaoGuoQiChuanJieList, s), hunYinQiButton("Mixer", Tool::hunYinQi, s), render("Render", Tool::render, s),
       cuHun("Rough mix", Tool::cuHun, s), settingsButton("Settings", Tool::settings, s),
       overflow("More", Tool::more, s), play("Play or stop original", Tool::play, s),
-      table(s, opened.result, settings.columns, settings.maxBoost), inspector(s, player), overlay(s) {
+      table(s, opened.result, settings.columns, settings.maxBoost), inspector(s, player, settings.maxBoost), overlay(s) {
     addAndMakeVisible(surface);
     player.useTimeline();
     inspector.loopChanged = [this](bool on) { loopPreview = on; player.setLoop(on); };
@@ -66,7 +66,15 @@ Workbench::Workbench(Style &s, Settings prefs)
     table.names = [this] { showEditor(Page::names); };
     duiQiButton.onClick = table.openDuiQi = inspector.duiQiWindow = [this] { player.stop(); showEditor(Page::duiQi); };
     notes.onClick = [this] { showEditor(Page::notes); };
-    table.dengHuaQiWindow = inspector.dengHuaQiWindow = [this](bool clip){player.stop();showEditor(clip?Page::xiaoFengQi:Page::dengHuaQi);};
+    inspector.dengHuaQiWindow = [this](bool clip){player.stop();showEditor(clip?Page::xiaoFengQi:Page::dengHuaQi);};
+    table.columnEditor = [this](int id) {
+        if (!track(selectedName)) return;
+        player.stop();
+        showEditor(id == output ? Page::names : detailPage(processKey(id)));
+    };
+    table.showProcess = [this] { inspector.setInfo(false); };
+    table.rename = [this](String name, String value) { save(name, {{"handName", value}}); };
+    table.toggleWarning = [this](const WarningRow &row, bool on) { toggleWarning(row, on); };
     inspector.quChuJingYinWindow = [this] { showEditor(Page::quChuJingYin); };
     table.operation = inspector.edit = [this](String name, String key, var u) { editOperation(name, key, u); };
     openOutput.onClick = [this] {
@@ -120,7 +128,7 @@ Workbench::Workbench(Style &s, Settings prefs)
             openLast();
     };
     overlay.cancel.onClick = [this] {
-        if (job) {
+        if (job && job->progress().canCancel()) {
             job->cancel();
             overlay.cancel.setEnabled(false);
             overlay.cancel.setButtonText("Cancelling…"_js);
@@ -136,49 +144,62 @@ Workbench::Workbench(Style &s, Settings prefs)
     };
     label(tempo, "♩  —"_js, 15, true);
     label(key, "Key  —"_js, 14);
-    tempo.setEditable(false, true);
-    tempo.setInterceptsMouseClicks(true, false);
-    tempo.menu = [this] {
-        double bpm = opened.result.music["bpm"];
+    for (auto *field : {&tempo, &key}) {
+        field->setEditable(false, true);
+        field->setWantsKeyboardFocus(true);
+        field->setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        field->setInterceptsMouseClicks(true, false);
+    }
+    auto chooseMusic = [this](bool isTempo) {
+        auto &field = isTempo ? tempo : key;
+        auto music = opened.result.music;
+        auto self = SafePointer<Workbench>(this);
         juce::PopupMenu menu;
-        for (auto factor : {.5, 2.}) {
-            auto adjusted = bpm * factor;
-            menu.addItem(
-                (factor < 1 ? String("Half") : String("Double")) + " tempo   " + String(adjusted, 1) + " BPM",
-                adjusted >= 30 && adjusted <= 320, false, [self = SafePointer<Workbench>(this), adjusted] {
-                    if (self)
-                        self->tempo.setText(String(adjusted, 2), juce::sendNotificationSync);
-                });
+        for (bool measured : {false, true}) {
+            auto setting = measured ? music[isTempo ? "measuredBpm" : "measuredKey"]
+                                    : music["notes"][isTempo ? "bpm" : "key"];
+            auto source = measured ? "detected" : "from Notes";
+            auto label = isTempo ? String((double)setting, 1) + " BPM" : keyLetters(setting.toString());
+            if (!isTempo && setting.toString().contains("mode unclear")) label = displayText("Not clearly major or minor");
+            bool available = isTempo ? (double)setting > 0 : label.isNotEmpty();
+            menu.addItem(displayText(measured ? "Measured" : "Notes") + (available ? "   " + label : String{}),
+                         available, music[isTempo ? "tempoSource" : "keySource"] == source,
+                         [self, isTempo, source] { if (self) self->setTiming(isTempo, source); });
         }
-        menu.addItem("Use session tempo", opened.state["timing"].hasProperty("bpm"), false,
-                     [self = SafePointer<Workbench>(this)] {
-                         if (self)
-                             self->tempo.setText({}, juce::sendNotificationSync);
-                     });
-        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&tempo));
+        if (isTempo) {
+            for (double factor : {.5, 2.}) {
+                double bpm = (double)music["bpm"] * factor;
+                menu.addItem(displayText(factor < 1 ? "Half tempo" : "Double tempo") + "   " + String(bpm, 1),
+                             bpm >= 30 && bpm <= 320, false,
+                             [self, bpm] { if (self) self->setTiming(true, "manual", bpm); });
+            }
+        }
+        menu.addItem(displayText(isTempo ? "Enter tempo…"_js : "Enter key…"_js), [self, isTempo] {
+            if (self) (isTempo ? self->tempo : self->key).showEditor();
+        });
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&field));
     };
-    tempo.onEditorShow = [this] {
-        if (auto *e = tempo.getCurrentTextEditor()) {
-            e->setText(displayText(opened.result.music["bpm"].toString()), false);
+    tempo.menu = [chooseMusic] { chooseMusic(true); };
+    key.menu = [chooseMusic] { chooseMusic(false); };
+    for (bool isTempo : {true, false}) {
+        auto &field = isTempo ? tempo : key;
+        field.onEditorShow = [this, isTempo] {
+            auto *e = (isTempo ? tempo : key).getCurrentTextEditor();
+            auto v = opened.result.music[isTempo ? "bpm" : "key"].toString();
+            e->setText(isTempo ? displayText(v) : keyLetters(v), false);
             e->selectAll();
-        }
-    };
-    tempo.onTextChange = [this] {
-        auto text = tempo.getText().trim();
-        auto bpm = (activeLanguage()=="es"?text.replaceCharacter(',', '.'):text).getDoubleValue();
-        if (text.isEmpty() || (bpm >= 30 && bpm <= 320)) {
-            auto next = opened.state.clone(), timing = next["timing"].clone();
-            if (!timing.isObject())
-                timing = object();
-            if (text.isEmpty())
-                timing.getDynamicObject()->removeProperty("bpm");
-            else
-                put(timing, "bpm", bpm);
-            put(next, "timing", timing);
-            commitDraft(opened.state, next);
-        }
-        refresh();
-    };
+        };
+        field.onTextChange = [this, isTempo] {
+            auto text = (isTempo ? tempo : key).getText().trim();
+            auto number = text.replaceCharacter(',', '.');
+            double bpm = number.getDoubleValue();
+            if (isTempo && number.containsOnly("0123456789.") && number.indexOfChar('.') == number.lastIndexOfChar('.') && bpm >= 30 && bpm <= 320)
+                setTiming(true, "manual", bpm);
+            else if (!isTempo && keyLetters(text).isNotEmpty())
+                setTiming(false, "manual", keyLetters(text));
+            refresh();
+        };
+    }
     label(preset, "Standard", 14, true);
     label(cardTitle, "Choose a session", 24, true);
     label(cardMessage, {}, 14);
@@ -204,6 +225,7 @@ Workbench::~Workbench() {
     chooser.reset();
     if (job) job->cancel();
     if (planning.valid()) planning.wait();
+    if (stripCounts.valid()) stripCounts.wait();
     if (audition.valid()) audition.wait();
     if (scan.valid()) scan.wait();
     if (opening.valid()) opening.wait();
@@ -214,6 +236,15 @@ const Track *Workbench::track(const String &name) const {
     for (auto &t : opened.result.tracks)
         if (t.name == name) return &t;
     return nullptr;
+}
+void Workbench::setTiming(bool isTempo, String source, var setting) {
+    auto next = copyObject(opened.state), timing = copyObject(next["timing"]);
+    auto name = isTempo ? "bpm" : "key";
+    timing.getDynamicObject()->removeProperty(name);
+    put(timing, isTempo ? "tempoSource" : "keySource", source);
+    if (!setting.isVoid()) put(timing, name, setting);
+    put(next, "timing", timing);
+    commitDraft(opened.state, next);
 }
 void Workbench::saveSettings() {
     if (!settings.save())
@@ -309,6 +340,7 @@ void Workbench::startAnalysis() {
     if (busy() || !hasSession() || opened.session.error.isNotEmpty()) return;
     player.select({});
     warningsWindow.reset();
+    currentPlan = ++revision;
     job = std::make_unique<AnalysisJob>(opened.session, settings, opened.state);
     overlay.cancel.setEnabled(true);
     overlay.cancel.setButtonText("Cancel");
@@ -428,8 +460,8 @@ void Workbench::selectTrack(const String &name) {
     }
     if (!changed) inspector.select(t);
     inspector.setParts(sessionMarkers(opened.result.music, opened.result.mix), t ? double(t->plan["timelineStart"]) : 0.);
-    if (changed && t && wantAfter && analysed)
-        prepareListen(*t, opened.result, true, wantYinLiangPiPei, loopPreview, false);
+    if (changed && t && analysed && (wantAfter || (player.playing() && wantYinLiangPiPei)))
+        prepareListen(*t, opened.result, wantAfter, wantYinLiangPiPei, loopPreview, false);
     play.setEnabled(t && !busy() && player.duration() > 0);
     before.setEnabled(play.isEnabled());
     repaint(statusBox);
@@ -525,18 +557,18 @@ void Workbench::refresh() {
                              ? displayText(String(grid.bpm, 1)) + "  " + String(grid.numerator) + "/" + String(grid.denominator)
                          : music.hasProperty("bpm") ? displayMessage("≈ {0} (variable)"_js, {displayText(String((double)music["bpm"], 1))})
                                                     : dash;
+        if (grid.bpm > 0 && (double)music["measuredBpm"] > 0 && !(bool)music["measuredFixed"])
+            tempoText = "≈ "_js + tempoText;
         if (music["tempoSource"].toString() == "from Notes")
             tempoText += " · "_js + displayText("Notes");
         tempo.setText("♩  "_js + tempoText, juce::dontSendNotification);
     }
     tempo.setTooltip(music["tempoSource"].toString() + " · "_js + String(100. * (double)music["confidence"], 0) +
                      "% beat confidence · downbeat "_js + String(grid.downbeat, 3) +
-                     " s. Double-click to edit BPM. Right-click for half or double tempo.");
-    auto keyName = music["key"].toString();
-    for (String mode : {"major", "minor"})
-        if (keyName.endsWith(" " + mode))
-            keyName = displayMessage("{0} " + mode, {keyName.upToLastOccurrenceOf(" ", false, false)});
-    key.setText(displayMessage("Key  {0}", {keyName.isEmpty() ? dash : keyName}) +
+                     " s.");
+    auto keyName = keyLetters(music["key"].toString());
+    if (music["key"].toString().contains("mode unclear")) keyName = displayText("Not clearly major or minor");
+    if (!key.isBeingEdited()) key.setText(displayMessage("Key  {0}", {keyName.isEmpty() ? dash : keyName}) +
                     (music["keySource"].toString() == "from Notes" ? " · "_js + displayText("Notes") : String{}),
                 juce::dontSendNotification);
     key.setTooltip(music["keySource"].toString() + " · "_js + String(100. * (double)music["keyConfidence"], 0) +
@@ -684,7 +716,7 @@ void Workbench::resized() {
         warningsButton.setBounds(h.removeFromRight(131).reduced(2, 1));
         if (hideButton.isVisible()) hideButton.setBounds(h.removeFromRight(128).reduced(2, 1));
         tempo.setBounds(h.removeFromLeft(182));
-        key.setBounds(h.removeFromLeft(152));
+        key.setBounds(h.removeFromLeft(std::max(108, juce::GlyphArrangement::getStringWidthInt(key.getFont(), key.getText()) + 12)));
         preset.setBounds(h.removeFromRight(68));
         headerSummary.setBounds(h);
         summaryBox = {};

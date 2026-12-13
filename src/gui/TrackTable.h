@@ -14,19 +14,16 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
         table.setMultipleSelectionEnabled(true);
         auto header = std::make_unique<Header>();
         header->menu = [this] { columnMenu().showMenuAsync(juce::PopupMenu::Options().withParentComponent(this)); };
-        header->dengHuaQiWindow=[this](bool clip){if(dengHuaQiWindow)dengHuaQiWindow(clip);};
-        header->format=[this]{if(names)names();};
-        header->openDuiQi = [this] {
-            if (openDuiQi)
-                openDuiQi();
-        };
+        header->showProcess = [this] { if (showProcess) showProcess(); };
+        header->editor = [this](int id) { if (columnEditor) columnEditor(id); };
+        header->format.onClick = [this] { if (names) names(); };
         table.setHeader(std::move(header));
         auto ids = visibleColumns(saved);
         for (const auto &c : columns) {
             auto flags = (int)juce::TableHeaderComponent::resizable;
             if (std::find(ids.begin(), ids.end(), c.id) != ids.end())
                 flags |= juce::TableHeaderComponent::visible;
-            const auto title = c.id == output ? "Output name · Format…"_js : c.name;
+            const auto title = c.name + (hasColumnEditor(c.id) ? " ▸"_js : String{});
             int minimum = std::max(39, c.width * 2 / 3);
             String longestReading;
             if (c.id == hpf || c.id == lpf) longestReading = "22000 Hz";
@@ -35,9 +32,8 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
             if (longestReading.isNotEmpty())
                 minimum = std::max(minimum, 15 + juce::GlyphArrangement::getStringWidthInt(
                     font(11,true,true), longestReading));
-            for (String locale : {"en", "es", "zh-Hant"})
-                minimum = std::max(minimum, 12 + juce::GlyphArrangement::getStringWidthInt(
-                    font(12,true), translatedLabel(locale, title)));
+            minimum = std::max(minimum, (c.id == output ? 86 : 12) + juce::GlyphArrangement::getStringWidthInt(font(12,true), title));
+            if (c.id == channels) minimum = std::max(minimum, 118);
             table.getHeader().addColumn(title, c.id, std::max(c.width, minimum), minimum, 450, flags);
         }
         table.getHeader().setStretchToFitActive(true);
@@ -46,11 +42,15 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
     std::function<void(String)> selected, editType, context;
     std::function<void(String, Column, bool)> change;
     std::function<void(String)> onColumns;
-    std::function<void(bool)> dengHuaQiWindow;
+    std::function<void(int)> columnEditor;
+    std::function<void()> showProcess;
+    std::function<void(String, String)> rename;
+    std::function<void(const WarningRow &, bool)> toggleWarning;
     std::function<void()> names, openDuiQi,xiaoGuoQiChuanJieWindow;
     std::function<void(String,bool)> layoutChange;
     std::function<void(String,String,var)> operation;
     void resized() override { table.setBounds(getLocalBounds()); }
+    void refreshReadings() { table.updateContent(); table.repaint(); }
     void paintOverChildren(Graphics &g) override {
         if (rows.empty() && !reviewed.tracks.empty())
             caption(g, "No tracks in this view. Show inactive tracks or use Library ▾ to restore tracks."_js,
@@ -106,23 +106,33 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
     }
 
   private:
-    struct Header : juce::TableHeaderComponent {
-        std::function<void()> menu;
-        std::function<void(bool)> dengHuaQiWindow;
-        std::function<void()> format, openDuiQi;
+    struct Header : juce::TableHeaderComponent, private juce::TableHeaderComponent::Listener {
+        std::function<void()> menu, showProcess;
+        std::function<void(int)> editor;
+        juce::TextButton format{"Format…"_js};
+        Header() {
+            getProperties().set("englishTitles", true);
+            addAndMakeVisible(format);
+            addListener(this);
+        }
+        ~Header() override { removeListener(this); }
+        void positionFormat() {
+            int index = getIndexOfColumnId(output, true);
+            format.setVisible(index >= 0);
+            if (index >= 0) format.setBounds(getColumnPosition(index).removeFromRight(72).reduced(3));
+        }
+        void tableColumnsChanged(juce::TableHeaderComponent *) override { positionFormat(); }
+        void tableColumnsResized(juce::TableHeaderComponent *) override { positionFormat(); }
+        void tableSortOrderChanged(juce::TableHeaderComponent *) override {}
+        void resized() override { TableHeaderComponent::resized(); positionFormat(); }
         void mouseDoubleClick(const juce::MouseEvent &e) override {
-            int id=getColumnIdAtX(e.x);
-            if((id==dengHuaQi || id==xiaoFengQi) && dengHuaQiWindow)dengHuaQiWindow(id==xiaoFengQi);
-            else if (getColumnIdAtX(e.x) == duiQi && openDuiQi)
-                openDuiQi();
-            else
-                TableHeaderComponent::mouseDoubleClick(e);
+            int id = getColumnIdAtX(e.x);
+            if (!e.mods.isPopupMenu() && hasColumnEditor(id) && editor) editor(id);
+            else TableHeaderComponent::mouseDoubleClick(e);
         }
         void columnClicked(int id, const juce::ModifierKeys &mods) override {
-            if (id == output && !mods.isPopupMenu() && format)
-                format();
-            else
-                TableHeaderComponent::columnClicked(id, mods);
+            if (!mods.isPopupMenu() && processKey(id).isNotEmpty() && showProcess) showProcess();
+            else TableHeaderComponent::columnClicked(id, mods);
         }
         void showColumnChooserMenu(int) override {
             if (menu) menu();
@@ -161,6 +171,33 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
                 caption(g, String(amount) + " %", getLocalBounds(), style.accent, 12, true,
                         Justification::centred);
             }
+        }
+    };
+    struct ProcessButton final : juce::Button {
+        ProcessButton() : juce::Button({}) { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
+        std::function<void(Graphics &)> draw;
+        std::function<void()> popup, open;
+        void mouseDoubleClick(const juce::MouseEvent &e) override {
+            if (!e.mods.isPopupMenu() && open) open();
+        }
+        void mouseDown(const juce::MouseEvent &e) override {
+            if (e.mods.isPopupMenu() && popup) popup();
+            else juce::Button::mouseDown(e);
+        }
+        void paintButton(Graphics &g, bool over, bool down) override {
+            if (draw) draw(g);
+            if (hasKeyboardFocus(false) || over || down) {
+                g.setColour(findColour(juce::TextButton::textColourOnId));
+                g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(3, 4), 3, 1);
+            }
+        }
+    };
+    struct OutputLabel final : juce::Label {
+        std::function<void()> select, popup;
+        void mouseDown(const juce::MouseEvent &e) override {
+            if (e.mods.isPopupMenu() && popup) { popup(); return; }
+            if (select) select();
+            juce::Label::mouseDown(e);
         }
     };
     struct Switch : juce::ToggleButton {
@@ -204,22 +241,35 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
         if (at(row) && editType) editType(at(row)->name);
     }
     void cellDoubleClicked(int row, int id, const juce::MouseEvent &) override {
-        if(id==chain && at(row) && xiaoGuoQiChuanJieWindow)xiaoGuoQiChuanJieWindow();
+        if(id==chain && at(row) && processState(*at(row), id) != ProcessState::unavailable && xiaoGuoQiChuanJieWindow)xiaoGuoQiChuanJieWindow();
         if(id==channels && at(row) && at(row)->parent.isNotEmpty() && layoutChange)layoutChange(at(row)->name,!at(row)->stereoCopy);
-        if (id == duiQi && at(row) && openDuiQi) openDuiQi();
-        if (id == output && names)
-            names();
+        if (id == duiQi && at(row) && processState(*at(row), id) != ProcessState::unavailable && openDuiQi) openDuiQi();
+        if (id == output)
+            if (auto *label = dynamic_cast<juce::Label *>(table.getCellComponent(output, row))) label->showEditor();
         if (id == instrument && at(row) && editType)
             editType(at(row)->name);
     }
     void cellClicked(int row, int id, const juce::MouseEvent &e) override {
         if (e.mods.isPopupMenu() && at(row) && context)
             context(at(row)->name);
-        else if (auto *t = at(row); t && processKey(id).isNotEmpty() && operation) {
+        else toggleCell(row, id);
+    }
+    void selectAndToggle(int row, int id) {
+        table.selectRow(row);
+        toggleCell(row, id);
+    }
+    void toggleCell(int row, int id) {
+        if (auto *t = at(row); t && id == channels && toggleWarning) {
+            if (auto *w = channelProposal(*t)) toggleWarning({t->name, t->classification.label(), *w}, !w->checked);
+        }
+        else if (auto *t = at(row); t && processState(*t, id) != ProcessState::unavailable && operation) {
             auto key = processKey(id);
-            if((t->fxCopy&&key!="xiaoGuoQiChuanJie")||(t->parent.isNotEmpty()&&key=="duiQi"))return;
+            if (id == hum && toggleWarning) {
+                if (auto *w = warningOf(*t, "Hum")) toggleWarning({t->name, t->classification.label(), *w}, !w->checked);
+                return;
+            }
             auto op = t->plan[juce::Identifier(key)];
-            if ((key == "duiQi" || key=="dengHuaQi") && !(bool)value(op)["offered"]) return;
+
             auto u = op["user"].clone();
             if (!u.isObject())
                 u = object();
@@ -239,12 +289,16 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
         if (!t)
             return {};
         if (auto key = processKey(id); key.isNotEmpty())
-            return t->plan[juce::Identifier(key)]["reason"].toString();
+            return t->plan[juce::Identifier(key)]["reason"].toString() +
+                   (processState(*t,id) == ProcessState::edited ? "\n" + displayText("Changed from the proposal") : String{});
+        if (id == outLevel) return displayText(outReading(*t, reviewed, maxBoost).reason);
         if (id == instrument)
             return t->classification.reason + (warningOf(*t,"Version") ? "\n"+warningOf(*t,"Version")->detail : String{}) + (heardDescription(*t).isEmpty() || t->classification.reason.startsWith("Heard:") ? String{} : "\n"+heardDescription(*t)) + " · "_js + String(juce::roundToInt(t->classification.confidence * 100)) +
                    "%\nDouble-click to change type or version";
         if(id==channels && t->parent.isNotEmpty())return "Double-click to switch the copy between mono and stereo";
-        if (id == warnings || id == channels) {
+        if (id == channels)
+            if (auto *w = channelProposal(*t)) return w->detail;
+        if (id == warnings) {
             StringArray lines;
             for (auto &w : t->warnings)
                 lines.add(w.name + " · "_js + w.detail);
@@ -256,14 +310,8 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
     String cellText(const Track &t, int id) const {
         auto &d = t.data;
         switch (id) {
-        case outLevel: {
-            auto op = t.plan["gain"];
-            auto v = value(op);
-            auto mode = v["measure"].toString();
-            return String(estimatedOutput(t, maxBoost), 1) + (mode == "LUFS"   ? " LUFS"
-                                                              : mode == "PEAK" ? " dBTP"
-                                                                               : " RMS");
-        }
+        case outLevel:
+            return dbLabel(outReading(t, reviewed, maxBoost).level) + " " + levelUnit(t);
         case filename:
             return t.parent.isEmpty()?t.name:"└ "_js+t.copyTag+" · "_js+t.sourceName();
         case channels:
@@ -271,6 +319,7 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
         case peak:
             return dbLabel(d["truePeak"]) + " dBTP";
         case level:
+            return dbLabel(measuredLevel(t)) + " " + levelUnit(t);
         case activeRms:
             return dbLabel(d["rms"]) + " RMS";
         case samplePeak:
@@ -313,20 +362,28 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
         if (!t) return;
         Rectangle<int> a(5, 0, std::max(0, w - 9), h);
         auto fg = t->enabled ? style.ink : style.muted;
-        if (id == number || id == hunYinQi) return;
+        if (id == number || id == hunYinQi || (id == output && t->output.isNotEmpty()) ||
+            (id == dc && processState(*t, dc) != ProcessState::unavailable)) return;
         if (auto key = processKey(id); key.isNotEmpty()) {
             auto op = t->plan[juce::Identifier(key)];
             if(t->parent.isNotEmpty() && key=="duiQi"){caption(g,"= v1",a,style.muted);return;}
             if(t->fxCopy && key!="xiaoGuoQiChuanJie"){caption(g,dash,a,style.muted);return;}
-            if (!enabled(op) && !(bool)value(op)["offered"] && !op["user"].isObject()) {
-                caption(g, dash, a, style.muted);
-                return;
-            }
+            auto state = processState(*t, id);
+            if (state == ProcessState::unavailable) { caption(g, dash, a, style.muted); return; }
             auto box = a.reduced(0, 4);
-            g.setColour(op["user"].isObject() ? style.selection : style.raised);
+            bool on = state != ProcessState::off, filled = state == ProcessState::edited;
+            g.setColour(filled ? style.accent : style.raised);
             g.fillRoundedRectangle(box.toFloat(), 3);
-            caption(g, opText(key, op, *t, maxBoost), box.reduced(2, 0), enabled(op) ? style.accent : style.muted,
+            g.setColour(on ? style.accent : style.line);
+            g.drawRoundedRectangle(box.toFloat().reduced(.5f), 3, 1);
+            caption(g, opText(key, op, *t, maxBoost), box.reduced(2, 0), filled ? style.bg : on ? style.accent : style.muted,
                     11, true, Justification::centred,key!="xiaoGuoQiChuanJie");
+        } else if (id == channels && channelProposal(*t)) {
+            auto box = a.reduced(0, 4);
+            bool on = channelProposal(*t)->checked;
+            g.setColour(on ? style.accent : style.line);
+            g.drawRoundedRectangle(box.toFloat().reduced(.5f), 3, 1);
+            caption(g, channelActionLabel(*t, *channelProposal(*t)), box, on ? style.accent : style.muted, 12, true, Justification::centred);
         } else if (id == instrument) {
             auto &c = t->classification;
             auto &f = types()[c.type].family;
@@ -341,7 +398,7 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
                 return;
             }
             for (auto &v : t->warnings) {
-                if(v.checked && (v.name=="Plosives" || v.name=="Sibilance"))continue;
+                if(v.checked && (v.name=="Plosives" || v.name=="Sibilance" || v.name=="Dynamics"))continue;
                 auto text = (v.checked ? "✓ "_js : "") + v.name;
                 int width = juce::GlyphArrangement::getStringWidthInt(font(12), displayText(text)) + 8;
                 caption(g, text, a.removeFromLeft(width), style.severity(v), 12);
@@ -351,7 +408,8 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
             auto value = cellText(*t, id);
             bool measured = id==outLevel || id == peak || id == level || (id >= duration && id <= gaps);
             caption(g, value, a,
-                    id == peak && (double)t->data["truePeak"] >= -1 ? style.amber
+                    (id == peak && (double)t->data["truePeak"] >= -1) ||
+                    (id == outLevel && outReading(*t, reviewed, maxBoost).reason.isNotEmpty()) ? style.amber
                     : value == dash                                  ? style.muted
                                                                     : fg,
                     measured ? 12 : 13, id == filename, Justification::centredLeft, measured,id==filename || id==output);
@@ -359,6 +417,25 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
     }
     juce::Component *refreshComponentForCell(int row, int id, bool, juce::Component *old) override {
         auto *t = at(row);
+        if (t && id == output && t->output.isNotEmpty()) {
+            auto *label = dynamic_cast<OutputLabel *>(old);
+            if (!label) { delete old; label = new OutputLabel(); }
+            label->select = [this, row] { table.selectRow(row); };
+            label->popup = [this, name = t->name] { if (context) context(name); };
+            if (label->isBeingEdited() && label->getName() != t->name) label->hideEditor(true);
+            label->setName(t->name);
+            label->setTitle("Output name " + t->name);
+            label->getProperties().set("verbatim", true);
+            label->setEditable(false, true);
+            label->setFont(font(13));
+            label->setColour(juce::Label::textColourId, t->handName.isNotEmpty() ? style.accent : style.ink);
+            if (!label->isBeingEdited()) label->setText(t->output, juce::dontSendNotification);
+            label->onEditorShow = [this, row] { table.selectRow(row); };
+            label->onTextChange = [this, label, name = t->name] {
+                if (rename) rename(name, label->getText().trim());
+            };
+            return label;
+        }
         if (t && !t->fxCopy && id == dengHuaQi && (bool)value(t->plan["dengHuaQi"])["offered"]) {
             auto *cell = dynamic_cast<DengHuaQiCell *>(old);
             if (!cell) {
@@ -371,7 +448,7 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
             cell->draw = [this, cell, row](Graphics &g) {
                 paintCell(g, row, dengHuaQi, cell->getWidth(), cell->getHeight(), table.isRowSelected(row));
             };
-            cell->setTooltip(op["reason"].toString() + "  Drag to change Tone.");
+            cell->setTooltip(getCellTooltip(row, id) + "  Drag to change Tone.");
             cell->done = [this, row, name = t->name, op](const juce::MouseEvent &e, bool dragged, int amount) {
                 auto u = op["user"].clone();
                 if (!u.isObject())
@@ -391,13 +468,47 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
             };
             return cell;
         }
-        if (!t || (id != number && id != hunYinQi)) {
+        if (t && id != dc && (processState(*t, id) != ProcessState::unavailable ||
+                               (id == channels && channelProposal(*t)))) {
+            auto *button = dynamic_cast<ProcessButton *>(old);
+            if (!button) { delete old; button = new ProcessButton(); }
+            auto key = processKey(id);
+            const auto *proposal = channelProposal(*t);
+            auto label = id == channels ? channelActionLabel(*t, *proposal) : opText(key, t->plan[juce::Identifier(key)], *t, maxBoost);
+            button->setButtonText(label);
+            button->setTitle(t->name + " " + (id == channels ? String("Channels") : stageName(key)) + " " + label);
+            button->setToggleState(id == channels ? proposal->checked : enabled(t->plan[juce::Identifier(key)]),
+                                   juce::dontSendNotification);
+            button->setTooltip(getCellTooltip(row, id));
+            button->draw = [this, row, id, button](Graphics &g) {
+                paintCell(g, row, id, button->getWidth(), button->getHeight(), table.isRowSelected(row));
+            };
+            button->onClick = [this, row, id] { selectAndToggle(row, id); };
+            button->popup = [this, name = t->name] { if (context) context(name); };
+            button->open = [this, row, id] {
+                if ((id == chain || id == duiQi) && columnEditor) {
+                    table.selectRow(row);
+                    columnEditor(id);
+                }
+            };
+            return button;
+        }
+        if (!t || (id != number && id != hunYinQi && (id != dc || processState(*t, dc) == ProcessState::unavailable))) {
             delete old;
             return nullptr;
         }
         auto *b = dynamic_cast<juce::ToggleButton *>(old);
         if (!b) delete old;
-        if (!b) b = id == number ? new juce::ToggleButton() : new Switch(style);
+        if (!b) b = id == hunYinQi ? new Switch(style) : new juce::ToggleButton();
+        if (id == dc) {
+            b->setButtonText("DC");
+            b->setTitle("DC " + t->name);
+            b->setTooltip(getCellTooltip(row,id));
+            auto op = t->plan["dc"];
+            b->setToggleState(enabled(op), juce::dontSendNotification);
+            b->onClick = [this, row] { selectAndToggle(row, dc); };
+            return b;
+        }
         String name = t->name;
         if (id == number) b->setButtonText(numberLabel(*t));
         b->setTitle((id == number ? "Include " : "Mixer · "_js) + name);

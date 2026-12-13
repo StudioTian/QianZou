@@ -113,6 +113,8 @@ struct HunYinQiSection {
     Stretch stretch;
     int rate = 0;
     size_t ready = 0;
+    bool complete() const { return ready > 0 && !preparingAfter && ready >= size_t(std::llround(stretch.length * rate)); }
+    bool canStart(bool fadersReady) const { return ready > 0 && (fadersReady || complete()); }
     std::vector<std::shared_ptr<const HunYinQiBlock>> blocks;
     std::map<String, double> levels, matches,monoChanges;
 };

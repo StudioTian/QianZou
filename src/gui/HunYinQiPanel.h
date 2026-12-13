@@ -51,6 +51,8 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
     std::unique_ptr<ResponsePlot> response;
     juce::TextButton curveSolo{"SOLO"};
     juce::Label progressDot;
+    double openingFraction = -1.;
+    juce::ProgressBar openingBar{openingFraction};
     Rectangle<int> curve, controls,imageBox;
     void paintStereo(Graphics&);
     double lastTick = 0, refDue = 0;

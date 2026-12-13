@@ -431,6 +431,17 @@ void analysisTests(const File &root) {
             "Cached track measurements do not start missing music analysis on open");
     AnalysisJob archiveJob(zipped, s, object());
     while (!archiveJob.progress().done) juce::Thread::sleep(10);
+    auto stages = archiveJob.progress();
+    require(stages.step == planningTracks && !stages.canCancel() && stages.completed[extracting] >= 2 &&
+            stages.completed[measuring] == 2 && stages.completed[instruments] == 2 &&
+            stages.completed[vocals] == 2 && stages.completed[relations] > 0 &&
+            stages.completed[planningTracks] == 2 && stages.completed == stages.totals,
+            "Archive analysis preserves per-stage counts through the final plan");
+    Progress live;
+    live.step = alignment;
+    require(live.canCancel(), "Align can be cancelled");
+    live.step = planningTracks;
+    require(!live.canCancel(), "A running final plan cannot be cancelled");
     require(archiveJob.progress().error.isEmpty() && ui::openCached(zipped, s).pending == 0,
             "Previously analysed archive opens from its complete cache");
     auto damaged = zipped.trackRoot.getChildFile("Audio/Lead.wav");
@@ -487,10 +498,15 @@ void analysisTests(const File &root) {
     auto state = object();
     require(saveDecisions(stateFile(s, session), state, inverted.getFileName(),
                           {{juce::Identifier(legacyLabel("fix_OUT Ø"_js)), false}}), "Store legacy warning choice");
-    auto prior = ui::warningRows(review(session, job.measurements, s.aliases, readState(s, session)));
-    require(std::any_of(prior.begin(), prior.end(), [&](const ui::WarningRow &r) {
-                return r.track == inverted.getFileName() && r.warning.name == "OUT Ø"_js && !r.warning.checked;
-            }), "Preserve earlier unticked polarity warning");
+    auto prior = review(session, job.measurements, s.aliases, readState(s, session));
+    require(std::any_of(prior.tracks.begin(), prior.tracks.end(), [&](const Track &t) {
+                auto *w = ui::warningOf(t, "OUT Ø"_js);
+                return t.name == inverted.getFileName() && w && !w->checked;
+            }), "Preserve earlier unticked polarity warning on its track");
+    auto sessionRows = ui::warningRows(prior);
+    require(std::none_of(sessionRows.begin(), sessionRows.end(), [](const auto &row) {
+                return StringArray{"OUT Ø"_js, "Align", "Hum", "DC", "Dynamics", "Fake stereo"}.contains(row.warning.name);
+            }), "Automatic track fixes stay out of session warnings");
     auto cachedSession = ui::openCached(session, s);
     require(cachedSession.pending == 0 && cachedSession.session.unreadable.count("Bad.wav") &&
                 cachedSession.result.tracks.size() == job.result.tracks.size(),
@@ -573,6 +589,10 @@ void analysisTests(const File &root) {
     require(!findTrack(excluded, copy).enabled && findTrack(excluded, copy).output.isEmpty(),
             "Exclusion removes output number on reopening");
     const auto &pair = findTrack(job.result, left);
+    require(ui::channelsLabel(pair) == "L+R → STEREO"_js &&
+            ui::channelsLabel(findTrack(job.result, right)) == "→ R of the pair"_js &&
+            ui::channelProposal(findTrack(job.result, standard))->name == "Fake stereo",
+            "Original channel proposals distinguish both sides and fake stereo");
     require(ui::saveWarning(stateFile(s, session), state, pair, *ui::warningOf(pair, "L/R pair"), false),
             "Save a stereo-pair warning choice for both sides");
     require(

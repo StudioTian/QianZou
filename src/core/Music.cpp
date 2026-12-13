@@ -313,9 +313,11 @@ String musicalKey(const std::array<double, 12> &pc, const std::array<double, 12>
         }
     confidence = std::clamp((best - second) * 4, 0., 1.);
     if (best < .25)
-        return {};
+        return "mode unclear";
     static const StringArray notes{"C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"};
-    return notes[root] + (confidence < .065 ? " (mode unclear)" : min ? " minor" : " major");
+    double thirds = std::max(pc[(root + 3) % 12], pc[(root + 4) % 12]);
+    bool absentThird = thirds < .08 * std::max(pc[root], pc[(root + 7) % 12]);
+    return notes[root] + (confidence < .065 || absentThird ? " (mode unclear)" : min ? " minor" : " major");
 }
 var findSections(const std::vector<Signal> &features, double dt, BeatGrid grid) {
     juce::Array<var> parts;
@@ -385,6 +387,16 @@ var sessionMarkers(const var &music, const var &mix) {
                      [](const var &a, const var &b) { return (double)a["at"] < (double)b["at"]; });
     return parts;
 }
+String keyLetters(String key) {
+    key = key.trim().replace("♭"_js, "b").replace("♯"_js, "#");
+    bool minor = key.endsWithIgnoreCase(" minor") || key.endsWithChar('m');
+    if (key.endsWithIgnoreCase(" minor") || key.endsWithIgnoreCase(" major")) key = key.dropLastCharacters(6);
+    else if (minor) key = key.dropLastCharacters(1);
+    if (key.isEmpty() || key.length() > 2 || !String("ABCDEFG").contains(key.substring(0, 1).toUpperCase()) ||
+        (key.length() == 2 && !String("b#").contains(key.substring(1))))
+        return {};
+    return key.substring(0, 1).toUpperCase() + key.substring(1) + (minor ? "m" : "");
+}
 var musicalDecisions(const var &analysis, const var &state) {
     auto m = analysis["detected"].clone();
     if (!m.getDynamicObject())
@@ -411,6 +423,7 @@ var musicalDecisions(const var &analysis, const var &state) {
                 put(notes, v.name, v.value);
         }
     put(m,"measuredBpm",m["bpm"]);put(m,"measuredFixed",m["fixed"]);
+    put(m, "measuredKey", m["key"]);
     put(m,"tempoMismatch",(double)m["bpm"]>0 && (double)notes["bpm"]>0 && !relatedTempo(m["bpm"],notes["bpm"]));
     put(m, "notes", notes);
     put(m, "documents", docs);
@@ -419,14 +432,29 @@ var musicalDecisions(const var &analysis, const var &state) {
     for (auto key : {"bpm", "numerator", "denominator", "key"})
         if (notes.hasProperty(key)) {
             put(m, key, notes[key]);
-            put(m, String(key) == "key" ? "keySource" : "tempoSource", "from Notes");
+            if (String(key) == "key") put(m, "keySource", "from Notes");
             if (String(key) == "bpm")
+            {
+                put(m, "tempoSource", "from Notes");
                 put(m, "fixed", true);
+            }
         }
-    if (double hand = state["timing"]["bpm"]; hand >= 30 && hand <= 320) {
+    auto timing = state["timing"];
+    if (timing["tempoSource"] == "detected" && (double)m["measuredBpm"] > 0) {
+        put(m, "bpm", m["measuredBpm"]);
+        put(m, "fixed", m["measuredFixed"]);
+        put(m, "tempoSource", "detected");
+    } else if (double hand = timing["bpm"]; hand >= 30 && hand <= 320) {
         put(m, "bpm", hand);
         put(m, "fixed", true);
         put(m, "tempoSource", "manual");
+    }
+    if (timing["keySource"] == "detected") {
+        put(m, "key", m["measuredKey"]);
+        put(m, "keySource", "detected");
+    } else if (auto hand = keyLetters(timing["key"].toString()); hand.isNotEmpty()) {
+        put(m, "key", hand);
+        put(m, "keySource", "manual");
     }
     put(m, "changes", notes["changes"]);
     auto parts = findSections({}, featureHop, {});
@@ -455,7 +483,7 @@ var musicalDecisions(const var &analysis, const var &state) {
     return m;
 }
 static String trackSignature(const Review &r) {
-    String signature = "M4-music-4";
+    String signature = "M4-music-5";
     for (auto &t : r.tracks) {
         if (t.parent.isNotEmpty()) continue;
         signature += "|" + t.name + "|" + t.data["pcmHash"].toString() + "|" + t.data["rate"].toString() + "|" +
@@ -468,12 +496,25 @@ bool musicInputsChanged(const Session &s, const Review &r) {
     return s.musicalAnalysis["inputKey"].toString() != trackSignature(r) ||
            s.musicalAnalysis["documentSignature"].toString() != documentSignature(s);
 }
-bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state, const Cancel &cancel, bool cacheOnly) {
+bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state, const Cancel &cancel, bool cacheOnly,
+                  const StageProgress &progress) {
+    auto report = [&](AnalysisStage stage, int done, int total, const String &name = {}) {
+        if (progress) progress(stage, done, total, name);
+    };
+    auto finish = [&] {
+        // Once the measurements are cached the remaining plan is installed atomically.
+        report(planningTracks, 0, (int)r.tracks.size());
+        if (cancel && cancel()) return false;
+        applyPlans(r, s, state, progress ? ItemProgress([&](int done, int total, const String &name) {
+            report(planningTracks, done, total, name);
+        }) : ItemProgress{});
+        return true;
+    };
     auto key = trackSignature(r);
     auto documents = documentSignature(s);
     if (s.musicalAnalysis["inputKey"].toString() == key && s.musicalAnalysis["documentSignature"].toString() == documents) {
-        applyPlans(r, s, state);
-        return true;
+        for (auto stage : {vocals, relations, alignment}) report(stage, 1, 1, "Cached");
+        return finish();
     }
     auto file = prefs.cache.getChildFile("music").getChildFile(key + ".json");
     auto analysis = juce::JSON::parse(file);
@@ -519,6 +560,7 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
                 return false;
             auto &kind = types()[t.classification.type];
             int idx = trackIndex++;
+            report(vocals, idx, (int)r.tracks.size(), t.name);
             if (t.removed)
                 continue;
             auto signal = placedSignal(t);
@@ -527,14 +569,7 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
                 put(voices, t.name, vocalEvents(e, hop));
             if (!t.enabled)
                 continue;
-            if (kind.name == "Overheads" || kind.name == "Room")
-                distant.push_back(&t);
-            if (kind.name == "Snare" || (!close && kind.name == "Kick"))
-                close = &t;
-            if (StringArray{"Kick", "Snare", "Tom", "Electric bass", "Electric guitar", "Acoustic guitar"}
-                    .contains(kind.name) &&
-                t.partner.isEmpty() && t.classification.version != "Sample")
-                groups[t.sourceGroup].push_back(&t);
+
             if (!preferred) {
                 sum.resize(std::max(sum.size(), signal.size()));
                 for (size_t i = 0; i < signal.size(); ++i)
@@ -569,6 +604,22 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
                 }
             }
         }
+        report(vocals, trackIndex, trackIndex);
+        int related = 0;
+        for (const auto &t : r.tracks) {
+            report(relations, related++, trackIndex, t.name);
+            if (cancel && cancel()) return false;
+            if (!t.enabled || t.removed) continue;
+            const auto &kind = types()[t.classification.type];
+            if (kind.name == "Overheads" || kind.name == "Room")
+                distant.push_back(&t);
+            if (kind.name == "Snare" || (!close && kind.name == "Kick"))
+                close = &t;
+            if (StringArray{"Kick", "Snare", "Tom", "Electric bass", "Electric guitar", "Acoustic guitar"}
+                    .contains(kind.name) &&
+                t.partner.isEmpty() && t.classification.version != "Sample")
+                groups[t.sourceGroup].push_back(&t);
+        }
         if (!preferred) {
             onsets = envelope(sum);
             for (size_t i = onsets.size(); i-- > 1;)
@@ -589,13 +640,19 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
         put(analysis, "sections", findSections(features, featureHop, {}));
         put(analysis, "detected", d);
         put(analysis, "voices", voices);
+        report(relations, related, trackIndex);
+        int pairs = close ? (int)distant.size() : 0, aligned = 0;
+        for (const auto &[id, members] : groups) pairs += std::max(0, (int)members.size() - 1);
+        report(alignment, 0, pairs);
         auto measure = [&](const Track &ref, const Track &mic, const Signal &x, bool rotate, Signal *groupSum) {
             if (cancel && cancel())
                 return;
+            report(alignment, aligned, pairs, mic.name);
             auto signal = placedSignal(mic);
             auto m = measureDuiQi(x, signal, sr, rotate);
             put(m, "reference", ref.name);
             put(duiQiSettings, mic.name, m);
+            report(alignment, ++aligned, pairs, mic.name);
             if (groupSum && (bool)m["enabled"]) {
                 Audio aligned{std::move(signal)};
                 applyMicDuiQi(aligned, sr, m["options"]["AUTO"]);
@@ -630,13 +687,14 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
             return false;
         put(analysis, "duiQi", duiQiSettings);
         saveJson(file, analysis);
+    } else {
+        for (auto stage : {vocals, relations, alignment}) report(stage, 1, 1, "Cached");
     }
     put(analysis, "inputKey", key);
     put(analysis, "documentSignature", documents);
     put(analysis, "documents", docs);
     put(analysis, "documentId", documentId);
     s.musicalAnalysis = analysis;
-    applyPlans(r, s, state);
-    return true;
+    return finish();
 }
 } // namespace qianzou

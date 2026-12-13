@@ -228,10 +228,11 @@ class AnalysisOverlay final : public juce::Component {
     juce::TextButton cancel{"Cancel"};
     void update(const Progress &p) {
         progress = p;
+        cancel.setVisible(p.canCancel());
         repaint();
     }
     void resized() override {
-        box = getLocalBounds().withSizeKeepingCentre(std::min(440, getWidth() - 24), 238);
+        box = getLocalBounds().withSizeKeepingCentre(std::min(510, getWidth() - 24), 348);
         cancel.setBounds(box.reduced(16).removeFromBottom(30).removeFromRight(90));
     }
     void paint(Graphics &g) override {
@@ -243,8 +244,11 @@ class AnalysisOverlay final : public juce::Component {
         auto a = box.reduced(18);
         caption(g, "Analyzing…"_js, a.removeFromTop(34), style.ink, 23, true);
         a.removeFromTop(8);
-        const char *stage[] = {"Prepare session files", "Measure tracks", "Classify and review session"};
-        for (int i = 0; i < 3; ++i) {
+        static constexpr const char *stage[]{"Extracting files", "Measure tracks", "Which instrument",
+                                             "Vocals and resonances", "Relations between tracks", "Align",
+                                             "What is done to each track"};
+        static_assert(std::size(stage) == stageCount);
+        for (int i = 0; i < stageCount; ++i) {
             auto line = a.removeFromTop(29);
             caption(g,
                     i < progress.step    ? "✓"_js
@@ -252,14 +256,18 @@ class AnalysisOverlay final : public juce::Component {
                                          : "○"_js,
                     line.removeFromLeft(21), i <= progress.step ? style.accent : style.muted, 14);
             auto clock = line.removeFromRight(62);
+            auto count = line.removeFromRight(78);
+            if (i <= progress.step)
+                caption(g, String(progress.completed[i]) + " / " + String(progress.totals[i]), count,
+                        style.muted, 12, false, Justification::centredRight, true);
             caption(g, stage[i], line, i > progress.step ? style.muted : style.ink, 14, i == progress.step);
             caption(g, i <= progress.step ? String(progress.seconds[i], 1) + " s" : dash, clock, style.muted, 12,
                     false, Justification::centredRight, true);
         }
         caption(g,
-                progress.step == 1
-                    ? String(progress.finished) + " / " + String(progress.total) + "   " + progress.current
-                    : String{},
+                progress.step == planningTracks && progress.current.isNotEmpty()
+                    ? "EQ · "_js + String(progress.finished + 1) + " / " + String(progress.total) + "   " + progress.current
+                    : progress.current,
                 a.removeFromTop(25), style.muted, 12);
     }
 

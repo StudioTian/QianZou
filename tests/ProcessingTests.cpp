@@ -191,7 +191,8 @@ void names() {
     nameOutputs(r, s, state);
     test(r.tracks.front().output.startsWith("MySong_01_Bass DI_Electric bass_DI_Bass_Bass DI_120_"),
          "template slots and markers");
-    test(r.tracks[1].output == "Hand_Name", "hand name overrides format and escapes separators");
+    test(r.tracks[1].output == "Hand_Name" && r.tracks[1].handName == "Hand/Name" && r.tracks[0].handName.isEmpty(),
+         "manual names retain their provenance while the output escapes separators");
     test(r.tracks[0].output.contains("Bass_DI") && !r.tracks[0].output.containsChar('{'),
          "auto and clean resolved");
 }
@@ -316,6 +317,16 @@ int processingTests(const File &root) {
              "cancelling after a parallel unit finishes discards every staged WAV and manifest");
     }
     auto report = juce::JSON::parse(first.folder.getChildFile("Report/report.json"));
+    {
+        auto counts = stripClipCounts(s, r, settings, opts.rate, {});
+        int strips = 0;
+        for (const auto &row : *report["outputs"].getArray())
+            if ((bool)row["stripped"]) {
+                test(counts.at(row["original"].toString()) == row["clips"].size(), "table Strip count matches the rendered clip list");
+                ++strips;
+            }
+        test(strips > 0, "fixture exercised a rendered Strip count");
+    }
     {
         auto options = object(), render = object();
         auto elsewhere = root.getChildFile("Other renders").getFullPathName();

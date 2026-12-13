@@ -45,13 +45,14 @@ var quChuJingYinSettings(const String &name);
 var presetData(const String &name);
 var loadPreset(const Settings &, const String &name);
 bool storePreset(const Settings &, const String &name, const var &);
-void applyPlans(Review &, const Session &, const var &state);
+void applyPlans(Review &, const Session &, const var &state, const ItemProgress &progress = {});
 void nameOutputs(Review &, const Session &, const var &state);
 String safeName(String);
 String familyColour(const String &family);
 inline var value(const var &op) { return op["value"]; }
 inline bool enabled(const var &op) { return (bool)op["value"]["enabled"]; }
 void overlayProperties(var &dest, const var &source);
+void applyTrackPolarity(Audio &, const Track &);
 Audio readAudio(const File &, double &rate);
 Audio readAudioWindow(const File &, int rate, int64_t start, size_t frames);
 Audio resample(const Audio &, double from, double to, const Cancel &cancel = {});
@@ -66,6 +67,8 @@ void applyDrumSidechain(Audio &, const Audio &key, double rate, double spill, do
                         double rangeDb, bool snare, double releaseMs, const var &groupHits = {});
 std::vector<Clip> quChuJingYinClips(const Audio &, double rate, const var &params);
 void applyClips(Audio &, double rate, const std::vector<Clip> &);
+std::map<String, int> stripClipCounts(const Session &, const Review &, const Settings &, int rate, const Cancel &);
+String gainLink(const Track &);
 struct Prepared {
     Audio audio;
     std::vector<Clip> clips;
@@ -114,6 +117,7 @@ struct Audition {
     String notice;
     Audio before, after;
     double rate = 0, start = 0, yinLiangPiPeiGain = 1;
+    bool matchBefore = false;
 };
 struct AuditionStream {
     std::function<double()> position;

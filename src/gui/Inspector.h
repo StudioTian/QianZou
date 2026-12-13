@@ -63,7 +63,7 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
         return {panel.getX() + 8 + channel * spacing, panel.getY() + 5, spacing - 2, 16};
     }
 
-    Inspector(Style &s, OriginalPlayer &p) : style(s), player(p), metrics(s) {
+    Inspector(Style &s, OriginalPlayer &p, double limit = 24) : style(s), player(p), maxBoost(limit), metrics(s) {
         addAndMakeVisible(process);
         addAndMakeVisible(info);
         addAndMakeVisible(monitor);
@@ -252,7 +252,7 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
             dragAnchor.reset();
             setStretch({0, player.duration()}, 0);
         }
-        if(info.getToggleState()&&levelTag.contains(e.getPosition())&&tiaoPingQiWindow)tiaoPingQiWindow();
+
     }
     bool keyPressed(const juce::KeyPress &k) override {
         if (!current || !hasKeyboardFocus(false)) return false;
@@ -274,7 +274,9 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
     }
     String getTooltip() override {
         if (!current) return {};
-        if(info.getToggleState() && levelTag.contains(getMouseXYRelative()))return current->plan["tiaoPingQi"]["reason"].toString();
+        if (info.getToggleState())
+            for (const auto &[bounds, label] : processTips)
+                if (bounds.contains(getMouseXYRelative())) return label;
         if (info.getToggleState() && tagArea.contains(getMouseXYRelative())) {
             StringArray lines;
             for (auto &w : current->warnings)
@@ -290,6 +292,7 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
   private:
     Style &style;
     OriginalPlayer &player;
+    double maxBoost;
     AnalysisGrid metrics;
     juce::Viewport metricsView;
     juce::TextButton process{"PROCESS"}, info{"INFO"};
@@ -310,13 +313,15 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
     juce::OwnedArray<ProcessCard> cards;
     juce::Slider monitor;
     std::optional<Track> current;
-    Rectangle<int> left, details, graph, waveBox, meters, tagArea,levelTag;
+    Rectangle<int> left, details, graph, waveBox, meters, tagArea;
+    std::vector<std::pair<Rectangle<int>,String>> processTips;
     juce::Path average, maximum, wave;
     MeterHold peaks;
     MeterHold::Pair instantaneous{}, rms{}, held{};
     bool wasPlaying = false;
     void layoutMetrics() {
-        metricsView.setBounds(details.withTrimmedTop(current&&current->fxCopy?117:98));
+        const int top = 62 + (current && current->fxCopy ? 19 : 0);
+        metricsView.setBounds(details.withTrimmedTop(top + processingTags(nullptr, details.withTrimmedTop(top)) + 16));
         int width = metricsView.getWidth();
         if (metrics.heightFor(width) > metricsView.getHeight()) width -= metricsView.getScrollBarThickness();
         width = std::max(0, width);
@@ -469,6 +474,34 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
                 }
         }
     }
+    int processingTags(Graphics *g, Rectangle<int> area) {
+        if (!current) return 0;
+        const int line = 18;
+        int x = 74, y = 0;
+        if (g) {
+            processTips.clear();
+            caption(*g, "PROCESSING", area.withHeight(line).withWidth(74), style.muted, 10, true);
+        }
+        for (const auto &col : columns) {
+            auto key = processKey(col.id);
+            if (key.isEmpty()) continue;
+            auto op = current->plan[juce::Identifier(key)];
+            auto state = processState(*current, col.id);
+            bool active = state == ProcessState::applied || state == ProcessState::edited;
+            String label = displayText(col.name);
+            if (active && col.id != polarity && col.id != dc)
+                label += " " + opText(key, op, *current, maxBoost);
+            int width = std::min(area.getWidth(), juce::GlyphArrangement::getStringWidthInt(font(11, true), label) + 10);
+            if (x + width > area.getWidth()) { x = 0; y += line; }
+            if (g) {
+                Rectangle<int> box(area.getX() + x, area.getY() + y, width, line);
+                caption(*g, label, box, active ? style.accent : style.muted, 11, true, Justification::centredLeft, false, true);
+                processTips.emplace_back(box, op["reason"].toString());
+            }
+            x += width;
+        }
+        return y + line;
+    }
     void paintInfo(Graphics &g) {
         auto a = details;
         auto &t = *current;
@@ -497,10 +530,7 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
             int width = juce::GlyphArrangement::getStringWidthInt(font(12, true), displayText(label)) + 10;
             caption(g, label, tag.removeFromLeft(width), style.severity(w), 12, true);
         }
-        auto processing=a.removeFromTop(20);
-        caption(g,"PROCESSING",processing.removeFromLeft(74),style.muted,10,true);
-        levelTag=processing.removeFromLeft(92);
-        caption(g,"Leveler",levelTag,enabled(t.plan["tiaoPingQi"])?style.accent:style.muted,12,true);
+        a.removeFromTop(processingTags(&g, a));
         caption(g, "ANALYSIS", a.removeFromTop(16), style.muted, 10, true);
     }
 };

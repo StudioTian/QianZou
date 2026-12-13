@@ -8,6 +8,9 @@ inline double auditionBlend(double current,bool after,double rate) {
     double step=1./(.010*rate);
     return current+std::clamp((after?1.:0.)-current,-step,step);
 }
+inline double auditionSample(double before, double after, double blend, double gain, bool matchBefore) {
+    return matchBefore ? std::lerp(before / gain, after, blend) : std::lerp(before, after * gain, blend);
+}
 // Device creation is deferred until the first audition.
 class OriginalPlayer final : private juce::AudioSource {
   public:
@@ -211,7 +214,7 @@ class OriginalPlayer final : private juce::AudioSource {
                         if (frame < 0 || frame >= lane.size()) return raw;
                         auto j = size_t(frame);
                         double wet = std::lerp(lane[j], lane[std::min(j+1, lane.size()-1)], frame-j);
-                        return std::lerp(raw / (yinLiangPiPeiEnabled ? a->yinLiangPiPeiGain : 1.), wet, afterBlend);
+                        return auditionSample(raw, wet, afterBlend, yinLiangPiPeiEnabled ? a->yinLiangPiPeiGain : 1., true);
                     };
                     raw = float(swapBlend < 1. ? std::lerp(sample(previous), sample(sounding), swapBlend) : sample(sounding));
                 }
@@ -241,7 +244,7 @@ class OriginalPlayer final : private juce::AudioSource {
                     auto sample=[&](const Audio &audio){auto &s=audio[std::min<size_t>(c,audio.size()-1)];size_t j=(size_t)pos;
                         return std::lerp(s[j],s[std::min(j+1,n-1)],pos-j);};
                     *out = (float)std::lerp(
-                        (double)*out, std::lerp(sample(a->before), listenGain * sample(a->after), blend), entry);
+                        (double)*out, auditionSample(sample(a->before), sample(a->after), blend, listenGain, a->matchBefore), entry);
                 }
                 if (clipRunning)
                     pos += step;

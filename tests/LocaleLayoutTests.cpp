@@ -103,6 +103,74 @@ int localeLayoutTests(const File& fixture) {
     collectionFontTest(fixture);
 #endif
     drawableFontTest();
+    {
+        qianzou::ui::Style style;
+        style.apply("Ink");
+        Review review;
+        auto &t = review.tracks.emplace_back();
+        t.name = "Vocal.wav"; t.output = "03 Vocal"; t.plan = object(); t.data = object();
+        auto v = object(), op = object(), user = object();
+        put(v, "offered", true); put(v, "enabled", true); put(v, "hz", 80.);
+        put(op, "proposed", v.clone()); put(op, "value", v); put(op, "user", user); put(t.plan, "hpf", op);
+        expect(processState(t,hpf) == ProcessState::applied, "applied proposal");
+        put(user, "hz", 80);
+        expect(processState(t,hpf) == ProcessState::applied, "equal numeric override stays lit");
+        put(user, "hz", 90.); put(v, "hz", 90.);
+        expect(processState(t,hpf) == ProcessState::edited, "different active setting fills the button");
+        put(v, "enabled", false);
+        expect(processState(t,hpf) == ProcessState::off, "disabled edit is grey");
+        auto level = object(), params = object();
+        put(params, "enabled", true); put(params, "target", -18.); put(params, "ceiling", -3.);
+        put(level, "value", params); put(t.plan, "gain", level);
+        put(t.data, "rms", -21.8); put(t.data, "lufs", -24.6); put(t.data, "truePeak", -1.6);
+        for (auto [mode, unit, reading] : {std::tuple{"RMS","RMS",-21.8}, {"LUFS","LUFS",-24.6}, {"PEAK","TP",-1.6}}) {
+            put(params,"measure",mode);
+            expect(levelUnit(t) == unit && measuredLevel(t) == reading, "input units follow the preset");
+        }
+        put(params,"measure","LUFS");
+        auto out = outReading(t, review, 24.);
+        expect(std::abs(out.level + 26.) < .001 && out.reason == "Limited by the peak ceiling", "below-target tooltip identifies the ceiling");
+        put(v,"range",6.); t.stripClips = 3;
+        expect(opText("zaoYinMen", op, t, 24.) == "-6.0 dB" && opText("quChuJingYin", op, t, 24.) == "3 clips",
+               "gate attenuation and Strip clip count");
+        TrackTable table(style, review, {}, 24.);
+        auto &list = *dynamic_cast<juce::TableListBox *>(table.getChildComponent(0));
+        auto &header = list.getHeader();
+        table.setSize(1900, 240); table.rebuild(false, t.name);
+        int active = 0, editor = 0;
+        table.showProcess = [&] { ++active; };
+        table.columnEditor = [&](int id) { editor = id; };
+        header.columnClicked(hpf, {});
+        expect(active == 1, "single process title selects PROCESS");
+        auto event = [&](int x) {
+            auto now = juce::Time::getCurrentTime();
+            juce::Point<float> point((float)x, 8.f);
+            return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point, {}, 0, 0, 0, 0, 0,
+                                    &header, &header, now, point, now, 2, false);
+        };
+        for (auto id : {dengHuaQi, quChuJingYin, xiaoFengQi, tiaoPingQi, duiQi, chain, ui::output}) {
+            header.setColumnVisible(id, true);
+            header.mouseDoubleClick(event(header.getColumnPosition(header.getIndexOfColumnId(id, true)).getCentreX()));
+            expect(editor == id && header.getColumnName(id).endsWith("▸"_js), "marked header opens its editor");
+        }
+        table.operation = [&](String, String, var) { ++active; };
+        list.getTableListBoxModel()->cellClicked(0, tiaoPingQi, event(0));
+        expect(active == 1 && processState(t, tiaoPingQi) == ProcessState::unavailable,
+               "a missing process cannot be enabled by clicking its dash");
+        bool openedNames = false;
+        table.names = [&] { openedNames = true; };
+        auto *formatButton = dynamic_cast<juce::Button *>(header.getChildComponent(0));
+        expect(formatButton && formatButton->getButtonText() == "Format…"_js, "output title contains Format");
+        formatButton->onClick();
+        expect(openedNames, "Format opens Output names");
+        std::unique_ptr<juce::Component> cell(list.getTableListBoxModel()->refreshComponentForCell(0, ui::output, false, nullptr));
+        auto *label = dynamic_cast<juce::Label *>(cell.get());
+        String saved;
+        table.rename = [&](String track, String name) { if (track == t.name) saved = name; };
+        expect(label && label->isEditableOnDoubleClick(), "output name edits in its own cell");
+        label->setText("Lead", juce::sendNotificationSync);
+        expect(saved == "Lead", "inline output name is sent to the selected track");
+    }
     auto fits = [&](const String& text, const juce::Font& face, Rectangle<int> area) {
         int width = juce::GlyphArrangement::getStringWidthInt(face, text);
         expect(text.isNotEmpty() && width <= area.getWidth(),
@@ -225,6 +293,7 @@ int localeLayoutTests(const File& fixture) {
                     auto key = button->getButtonText();
                     if (key != "BEFORE" && key != "AFTER" && key != "GAIN MATCH") continue;
                     auto text = displayText(key);
+                    if (key == "GAIN MATCH") expect(button->getToggleState(), "main gain match starts enabled");
                     expect(locale != "es" || text == text.toUpperCase(), "transport casing: " + text);
                     fits(text, style.getTextButtonFont(*button, button->getHeight()),
                          button->getLocalBounds().reduced(qianzou::ui::Style::textButtonInset, 0));

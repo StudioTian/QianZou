@@ -30,6 +30,14 @@ double errorBetween(const std::vector<double> &a, const std::vector<double> &b, 
 } // namespace
 
 int hunYinQiTests(const File &root) {
+    HunYinQiSection opening;
+    opening.rate = 1000; opening.stretch.length = 4;
+    opening.ready = 4000; opening.preparingAfter = true;
+    if (opening.canStart(false) || !opening.canStart(true)) throw std::runtime_error("First opening must wait for AFTER");
+    opening.preparingAfter = false; opening.ready = 500;
+    if (opening.canStart(false)) throw std::runtime_error("First opening must wait for the entire stretch");
+    opening.ready = 4000;
+    if (!opening.canStart(false)) throw std::runtime_error("Complete stretch can initialize the starting faders");
     int count = 0;
     auto test = [&](bool ok, const char *why) {
         if (!ok)

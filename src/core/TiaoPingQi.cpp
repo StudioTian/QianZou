@@ -268,6 +268,10 @@ void planTiaoPingQi(Track &t) {
         db.push_back(a[i]);
     auto op = t.plan["tiaoPingQi"];
     auto ride = levelRide(db, .02, value(op));
+    double movement = 0.;
+    for (const auto &point : ride.points)
+        movement = std::max(movement, std::abs(20. * std::log10(point.gain)));
+    put(op, "movement", movement);
     put(op, "reason", "Input estimate: " + ride.summary());
     if (ride.beforeSpread >= 5. || !ride.words.empty()) {
         bool fixed = enabled(op) && !ride.points.empty();
