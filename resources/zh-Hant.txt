@@ -858,7 +858,7 @@ countries: TW HK
 "proposed shave" = "建議削峰量"
 "VST3 effects run after WIDTH and before final level." = "VST3 效果位於 寬度 之後、最終音量之前。"
 "5 ms ramp at a discontinuous file edge." = "對不連續的音檔邊界套用 5 ms 漸變。"
-"Transition above 20 kHz when output rate exceeds 44.1 kHz." = "輸出 sample rate 高於 44.1 kHz 時，在 20 kHz 以上設置過渡頻帶。"
+"Low-pass transition above 20 kHz." = "低通濾波器的過渡頻帶位於 20 kHz 以上。"
 "Bypassed" = "已 bypass"
 "No correction" = "無修正"
 "Yes" = "是"

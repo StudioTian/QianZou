@@ -201,7 +201,7 @@ juce::PopupMenu Workbench::makeTrackMenu(const String& name){
         }
         auto choose=[self,source,name](String type,String version){
             if(self && self->opened.session.source==source && self->track(name))
-                self->save(name,{{"type",type},{"version",version}},self->track(name)->partner);
+                self->changeType(name, findType(type), version);
         };
         auto current=types()[row->classification.type].name,version=row->classification.version;
         auto heard=row->data["heard"];
@@ -311,6 +311,13 @@ juce::PopupMenu typeMenu(const Classification &current, std::function<void(int, 
     }
     return menu;
 }
+bool Workbench::changeType(const String &name, int type, const String &version) {
+    auto *t = track(name);
+    if (!t || type < 0 || busy()) return false;
+    auto before = opened.state;
+    setTrackType(opened.state, *t, type, version);
+    return finishEdit(true, before);
+}
 void Workbench::editType(const String &name) {
     auto *t = track(name);
     if (!t || busy())
@@ -327,7 +334,7 @@ void Workbench::editType(const String &name) {
             return;
         bool changed=t->classification.type!=i;
         auto kind = types()[i].name;
-        if(self->save(name,{{"type",kind},{"version",version}},t->partner) && changed)
+        if(self->changeType(name, i, version) && changed)
             self->learnWord(name, kind);
     });
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&table).withMousePosition());

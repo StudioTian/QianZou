@@ -219,6 +219,20 @@ void Workbench::showEditor(Page page) {
         return;
     }
     editor.reset();
+    if (page == Page::hunYinQi && !(bool)opened.state["hunYinQi"]["opened"]) {
+        auto mix = copyObject(opened.state["hunYinQi"]);
+        put(mix, "opened", true);
+        if (!mix.hasProperty("started")) {
+            StringArray firstDesk;
+            for (auto &t : opened.result.tracks)
+                if (t.hunYinQi && !t.removed) firstDesk.addIfNotAlreadyThere(t.joinedTo.isEmpty() ? t.name : t.joinedTo);
+            put(mix, "firstDesk", var(firstDesk));
+        }
+        opened.state = copyObject(opened.state);
+        put(opened.state, "hunYinQi", mix);
+        opened.result.mix = mix;
+        saves.submit(stateFile(settings, opened.session), opened.state);
+    }
     auto ctx=editorContext();ctx.rendered=lastOutput;auto content=makeEditor(std::move(ctx),page);
     content->setLookAndFeel(&style);
     editor =
@@ -284,6 +298,7 @@ void Workbench::startRender(const RenderOptions &opts) {
                            if (musicInputsChanged(s,r)) analyseMusic(s, r, prefs, state,
                                         [this] { return cancelRender.load() || stopping.load(); });
                        }
+                       r.mix = state["hunYinQi"];
                        return renderSession(
                            s, r, prefs, opts, [this](double p) { renderProgress = p; },
                            [this] { return cancelRender.load() || stopping.load(); });

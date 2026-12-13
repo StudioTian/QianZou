@@ -2,6 +2,7 @@
 #include "Yamnet.h"
 #include "Core.h"
 #include "Music.h"
+#include "RenderMedia.h"
 #include <latch>
 #include <set>
 
@@ -18,6 +19,8 @@ var readState(const Settings &s, const Session &session) {
     auto state = juce::JSON::parse(stateFile(s, session));
     if (!state.isObject())
         state = object();
+    auto location = juce::JSON::parse(stateFile(s, session).withFileExtension(".render.json"));
+    if (location.hasProperty("folder")) put(state, "lastRenderFolder", location["folder"]);
     auto profile = juce::JSON::parse(s.home.getChildFile("workflow.json"));
     if (profile.isObject()) {
         auto cfg = state["sessionOptions"].clone();
@@ -27,6 +30,10 @@ var readState(const Settings &s, const Session &session) {
             if (profile.hasProperty(key))
                 put(cfg, key, profile[key]);
         if (profile.hasProperty("destination")) {
+            if (!state.hasProperty("lastRenderFolder")) {
+                auto existing = renderedFolder(session, state);
+                if (existing != File{}) put(state, "lastRenderFolder", existing.getFullPathName());
+            }
             auto render = cfg["render"].clone();
             if (!render.isObject())
                 render = object();
@@ -57,6 +64,22 @@ bool saveWorkflow(const Settings &s, const var &base, const var &edit) {
         profile = object();
     overlayProperties(profile, changes);
     return saveJson(file, profile);
+}
+void setTrackType(var &state, const Track &track, int type, const String &version) {
+    bool changed = track.classification.type != type || track.classification.version != version;
+    auto next = copyObject(state);
+    for (auto &name : {track.sourceName(), track.partner}) {
+        if (name.isEmpty()) continue;
+        auto old = state.getProperty(name, {});
+        auto entry = changed ? object() : copyObject(old);
+        if (changed)
+            for (auto key : {"handName", "enabled", "removed", "hidden", "hunYinQi", "fix_Empty", "fix_Duplicate"})
+                if (old.hasProperty(key)) put(entry, key, old[key]);
+        put(entry, "type", types()[type].name);
+        put(entry, "version", version);
+        put(next, name, entry);
+    }
+    state = std::move(next);
 }
 bool saveDecisions(const File &file, var &state, const String &track,
                    std::initializer_list<std::pair<juce::Identifier, var>> changes, const String &partner) {

@@ -525,11 +525,12 @@ class RenderPanel final : public EditorPanel {
         reaper.setToggleState(saved.getProperty("reaper", true), juce::dontSendNotification);
         options(level,{"Curve in the DAW","Printed"},(bool)saved.getProperty("levelEnvelope",true)?"Curve in the DAW":"Printed");
         daw.setToggleState(saved.getProperty("dawProject", true), juce::dontSendNotification);
-        cubase.setToggleState(saved["cubase"], juce::dontSendNotification);
+        cubase.setToggleState(saved.getProperty("cubase", RenderOptions{}.cubase), juce::dontSendNotification);
         live.setToggleState(saved["liveSet"], juce::dontSendNotification);
         aaf.setToggleState(saved["aaf"], juce::dontSendNotification);
         protect.setToggleState(saved.getProperty("protectEdits", true), juce::dontSendNotification);
-        options(target, {"For Pro Tools", "For Logic"}, (bool)saved["logic"] ? "For Logic" : "For Pro Tools");
+        options(target, {"For Pro Tools", "For Logic"},
+                (bool)saved.getProperty("logic", RenderOptions{}.logic) ? "For Logic" : "For Pro Tools");
         requestedBits = bits.getSelectedId();
         requestedLevel = level.getSelectedId();
         for (auto *item : {&reaper, &daw, &cubase, &live, &aaf})
@@ -630,7 +631,7 @@ class RenderPanel final : public EditorPanel {
         put(cfg,"snapToGrid",o.snapToGrid);
         put(cfg, "reaper", o.reaper);
         o.dawProject = daw.getToggleState();
-        o.cubase = cubase.getToggleState() && o.dawProject;
+        o.cubase = cubase.getToggleState();
         o.liveSet = live.getToggleState();
         o.aaf = aaf.getToggleState();
         o.logic = target.getSelectedId() == 2;

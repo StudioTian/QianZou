@@ -407,7 +407,8 @@ void Workbench::selectTrack(const String &name) {
         auto pos = player.position();
         selectedName = name;
         xiaoGuoQiChuanJieNotice.clear();
-        auto r = player.select(t ? opened.session.trackRoot.getChildFile(t->sourceName()) : File{});
+        auto r = player.select(t ? opened.session.trackRoot.getChildFile(t->sourceName()) : File{},
+                               t ? seconds(t->data) : 0.);
         if (r.failed())
             message = r.getErrorMessage();
         else if (resume && t) {

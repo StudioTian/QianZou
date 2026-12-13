@@ -621,20 +621,24 @@ Prepared prepareAudio(const Session &s, const Track &t, double rate, const Setti
         p.clips = quChuJingYinClips(p.audio, rate, value(t.plan["quChuJingYin"]));
     return p;
 }
-double requestedGain(const Audio &a, double rate, const var &gain, double maxBoost) {
-    if (!enabled(gain))
-        return 0;
+static double targetGain(const Levels &m, const var &gain) {
     auto v = value(gain);
-    auto m = measure(a, rate);
     auto mode = v["measure"].toString();
     double db = mode == "PEAK" ? m.peak : mode == "LUFS" ? m.integrated : m.rms;
-    if (mode == "Off" || db <= silenceDb)
+    if (!enabled(gain) || mode == "Off" || db <= silenceDb)
         return 0;
-    return std::min({maxBoost, (double)v["target"] - db, (double)v["ceiling"] - m.peak});
+    return (double)v["target"] - db;
 }
-Levels finishAudio(Audio &a, double rate, double &gain, double ceiling,const var& xiaoFengQi,XiaoFengQiReading* reading,const Track* track,XiaoGuoQiChuanJieResult* fx,const Cancel& cancel,bool xiaoGuoQiChuanJieInputOnly) {
+double requestedGain(const Audio &a, double rate, const var &gain, double maxBoost) {
+    if (!enabled(gain) || value(gain)["measure"].toString() == "Off") return 0;
+    auto m = measure(a, rate);
+    return std::min({maxBoost, targetGain(m, gain), (double)value(gain)["ceiling"] - m.peak});
+}
+Levels processOutput(Audio &a, double rate, double gain, double ceiling, const var &xiaoFengQi,
+                     XiaoFengQiReading *reading, const Track *track, XiaoGuoQiChuanJieResult *fx,
+                     const Cancel &cancel, bool xiaoGuoQiChuanJieInputOnly) {
     scale(a, amp(gain));
-    if (rate > 44100)
+    if (rate * .5 > 20000.)
         zeroFilter(a, rate, 20000, 4, false, true);
     if (enabled(xiaoFengQi)) {
         auto result = applyXiaoFengQi(a, rate, value(xiaoFengQi), ceiling);
@@ -652,11 +656,31 @@ Levels finishAudio(Audio &a, double rate, double &gain, double ceiling,const var
         if(kuanDu){result.residual=monoLoss(a);result.monoLoss=monoLoss(a,&original);}
         if(fx)*fx=std::move(result);
     }
-    // Only discontinuous endpoints need a ramp; existing digital silence is left alone.
+    return measure(a, rate);
+}
+double finalLevelTrim(const Levels &levels, const Track *track, double ceiling) {
+    auto chain = track ? value(track->plan["xiaoGuoQiChuanJie"]) : var{};
+    double trim = (bool)chain["enabled"] && chain["plugins"].size() ? targetGain(levels, track->plan["gain"]) : 0.;
+    return std::min(trim, ceiling - levels.peak);
+}
+Levels finishAudio(Audio &a, double rate, double &gain, double ceiling, const var &xiaoFengQi,
+                   XiaoFengQiReading *reading, const Track *track, XiaoGuoQiChuanJieResult *fx,
+                   const Cancel &cancel, bool xiaoGuoQiChuanJieInputOnly) {
+    auto levels = processOutput(a, rate, gain, ceiling, xiaoFengQi, reading, track, fx, cancel, xiaoGuoQiChuanJieInputOnly);
+    if (xiaoGuoQiChuanJieInputOnly) return levels;
+    double trim = finalLevelTrim(levels, track, ceiling);
+    gain += trim;
+    return applyFinalLevel(a, rate, trim, levels);
+}
+Levels applyFinalLevel(Audio &a, double rate, double trim, const Levels &before) {
+    if (trim != 0.) scale(a, amp(trim));
+    bool faded = false;
     for (auto &s : a)
         if (!s.empty()) {
             size_t n = std::min(s.size(), frames(.005, rate));
             bool first = std::abs(s.front()) > 1.e-7, last = std::abs(s.back()) > 1.e-7;
+            if (!first && !last) continue;
+            faded = true;
             for (size_t i = 0; i < n; ++i) {
                 double g = double(i) / std::max<size_t>(1, n - 1);
                 if (first)
@@ -665,13 +689,6 @@ Levels finishAudio(Audio &a, double rate, double &gain, double ceiling,const var
                     s[s.size() - 1 - i] *= g;
             }
         }
-    auto m = measure(a, rate);
-    if (m.peak > ceiling) {
-        double trim = ceiling - m.peak;
-        scale(a, amp(trim));
-        gain += trim;
-        m = measure(a, rate);
-    }
-    return m;
+    return faded || trim != 0. ? measure(a, rate) : before;
 }
 } // namespace qianzou

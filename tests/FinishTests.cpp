@@ -265,23 +265,27 @@ int finishTests(const File &root) {
     auto renderedTracks = cuHunTracks(manifest, r);
     auto desk = cuHunDesk(renderedTracks, manifest, {});
     check(desk.channels.size() == 2 && desk.stretch.length == dry.size() / (double)sr, "whole rendered desk");
+    for (auto &c : desk.channels)
+        check(c.db == 0. && (double)manifest["desk"]["channels"][juce::Identifier(c.id)]["db"] == 0.,
+              "skipping the miniMix exports unity for every channel");
     auto trial = manifest.clone(), hunYinQiButton = object(), channelsById = object(), editedChannel = object();
     put(editedChannel, "db", -8.);
     put(editedChannel, "pan", -.30);
     put(channelsById, vocal->name, editedChannel);
     put(hunYinQiButton, "channels", channelsById);
+    put(hunYinQiButton, "opened", true);
     put(trial, "desk", hunYinQiButton);
     auto fromMini = cuHunDesk(renderedTracks, trial, {});
-    HunYinQiDesk defaults(renderedTracks, {});
-    std::map<String, double> outputLevels;
-    for (auto &t : renderedTracks.tracks)
-        outputLevels[t.name] = t.data["rms"];
-    defaults.startFaders(outputLevels);
-    for (size_t i = 0; i < fromMini.channels.size(); ++i) {
-        auto &c = fromMini.channels[i];
-        check(c.id == vocal->name ? (c.db == -8. && c.pan == -.3) : c.db == defaults.channels[i].db,
-              "Rough mix recalls Mixer or uses measured start rule");
+    for (auto &c : fromMini.channels) {
+        check(c.id == vocal->name ? (c.db == -8. && c.pan == -.3) : c.db == -35.,
+              "Rough mix recalls the desk and parks the absent kick at -35 dB");
     }
+    put(hunYinQiButton, "firstDesk", var(StringArray{vocal->name}));
+    channelsById.getDynamicObject()->removeProperty(vocal->name);
+    auto discarded = cuHunDesk(renderedTracks, trial, {});
+    for (auto &c : discarded.channels)
+        check(c.db == (c.id == vocal->name ? 0. : -35.),
+              "discarding the first balance retains unity only for channels on that desk");
     Ride labels;
     labels.phrases = {{0, 1, -20, 0}, {1, 2, -12, 3}};
     labels.words = {{1, 2, -10, -2}};

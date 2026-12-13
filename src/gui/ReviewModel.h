@@ -298,47 +298,44 @@ inline OpenedSession openCached(Session session, const Settings &s, const Cancel
     session.error = prepared.getErrorMessage();
     juce::int64 uncachedBytes = 0;
     auto model=Yamnet::installed(s);
-    if (prepared.wasOk() && !model->layers.empty() && !pendingExtraction.isEmpty()) {
-        prepared=prepare(session,s,cancel);
-        session.error=prepared.getErrorMessage();
-        if(prepared.wasOk())pendingExtraction.clear();
-    }
     if (prepared.wasOk())
         for (auto &name : session.tracks) {
             if (cancel && cancel()) break;
             if (session.unreadable.count(name)) continue;
-            auto cached = pendingExtraction.contains(name)
-                              ? var{}
-                              : cachedAnalysis(session.trackRoot.getChildFile(name), s.cache);
-            if (!model->layers.empty() && !pendingExtraction.contains(name)) {
-                auto heard=soundAnalysis(session.trackRoot.getChildFile(name),s.cache,*model,cancel);
-                if (cached.isObject())put(cached,"heard",heard);
+            auto file = session.trackRoot.getChildFile(name);
+            String error;
+            auto cached = pendingExtraction.contains(name) ? var{} : cachedAnalysis(file, s.cache, &error);
+            if (error.isNotEmpty()) {
+                session.unreadable[name] = error;
+                continue;
             }
-            if (cached.isObject())
+            if (cached.isObject()) {
+                if (!model->layers.empty()) {
+                    auto heard = cachedSoundAnalysis(file, s.cache, *model);
+                    if (heard.isArray()) put(cached, "heard", heard);
+                    else ++out.pending;
+                }
                 out.data.emplace(name, std::move(cached));
-            else {
+            } else {
                 ++out.pending;
-                uncachedBytes += session.trackRoot.getChildFile(name).getSize();
+                uncachedBytes += file.getSize();
             }
         }
-    if (out.pending) {
-        if (!uncachedBytes && session.archive) uncachedBytes = session.source.getSize();
-        out.estimatedSeconds = std::max(1, out.pending / 2 + (int)(uncachedBytes / (16 * 1024 * 1024)));
-    } else if (prepared.wasOk()) {
-        if (!pendingExtraction.isEmpty()) {
-            auto extracted = prepare(session, s, cancel);
-            if (extracted.failed()) {
-                session.error = extracted.getErrorMessage();
-                out.session = std::move(session);
-                return out;
-            }
-        }
+    if (!pendingExtraction.isEmpty() && !out.pending) ++out.pending;
+    if (!out.pending && prepared.wasOk() && !out.data.empty()) {
         try {
-            out.result = review(session, out.data, s.aliases, out.state);
-            analyseMusic(session, out.result, s, out.state, cancel);
+            auto result = review(session, out.data, s.aliases, out.state);
+            if (analyseMusic(session, result, s, out.state, cancel, true))
+                out.result = std::move(result);
+            else
+                out.pending = (int)out.data.size();
         } catch (const std::exception &exception) {
             session.error = String::fromUTF8(exception.what());
         }
+    }
+    if (out.pending) {
+        if (!uncachedBytes && session.archive) uncachedBytes = session.source.getSize();
+        out.estimatedSeconds = std::max(1, out.pending / 2 + (int)(uncachedBytes / (16 * 1024 * 1024)));
     }
     out.session = std::move(session);
     return out;

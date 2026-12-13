@@ -372,15 +372,20 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
     }
     session.tracks.sortNatural();
     if (session.tracks.isEmpty()) return Result::fail("Session contains no supported audio");
+    if (pendingExtraction) return Result::ok();
     juce::AudioFormatManager formats;
     formats.registerBasicFormats();
     for (auto name : session.tracks) {
         if (cancel && cancel()) return Result::fail("Cancelled");
         if (session.unreadable.count(name)) continue;
-        if (pendingExtraction && pendingExtraction->contains(name)) continue;
-        std::unique_ptr<juce::AudioFormatReader> reader(
-            formats.createReaderFor(session.trackRoot.getChildFile(name)));
-        if (!reader) session.unreadable[name] = "Audio header is unreadable or file is missing";
+        auto file = session.trackRoot.getChildFile(name);
+        auto size = file.getSize(), mtime = file.getLastModificationTime().toMilliseconds();
+        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+        if (!reader) {
+            auto &error = session.unreadable[name];
+            error = "Audio header is unreadable or file is missing";
+            cacheAnalysisError(file, settings.cache, error, size, mtime);
+        }
     }
     return Result::ok();
 }

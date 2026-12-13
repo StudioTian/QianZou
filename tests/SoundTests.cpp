@@ -1,5 +1,6 @@
 #include "core/Yamnet.h"
 #include "core/Locale.h"
+#include "gui/ReviewModel.h"
 #include <complex>
 #include <numbers>
 #include <random>
@@ -182,12 +183,57 @@ int soundTests(const File &dir) {
                "audio inference fixture");
     }
     auto votes = soundAnalysis(sourceFile, settings.cache, model, {});
-    expect(votes.size() > 0, "first open produces sound suggestions");
+    expect(votes.size() > 0, "analysis produces sound suggestions");
     auto cached = soundAnalysis(sourceFile, settings.cache, model, [] { return true; });
     expect(juce::JSON::toString(votes) == juce::JSON::toString(cached), "cached scores avoid inference");
     model.fingerprint += "changed";
     expect(soundAnalysis(sourceFile, settings.cache, model, [] { return true; }).isVoid(),
            "changed model invalidates cache");
+    {
+        auto installed = settings.home.getChildFile("models/yamnet.bin");
+        expect(installed.getParentDirectory().createDirectory().wasOk(), "create model fixture directory");
+        auto out = installed.createOutputStream();
+        expect(out != nullptr, "create installed model fixture");
+        out->write("QZYAM001", 8);
+        out->writeInt(521);
+        out->writeInt(28);
+        for (auto label : model.classes) {
+            out->writeInt(label.length());
+            out->write(label.toRawUTF8(), label.length());
+        }
+        constexpr int widths[]{32, 64, 128, 128, 256, 256, 512, 512, 512, 512, 512, 512, 1024, 1024};
+        int channels = 1;
+        for (int i = 0; i < 28; ++i) {
+            auto &layer = model.layers[i];
+            int count = layer.kind == 3 ? 521 : layer.kind == 1 ? channels : widths[(i + 1) / 2];
+            for (auto field : {layer.kind, channels, count, layer.stride}) out->writeInt(field);
+            int weights = layer.kind == 1 ? 9 * channels : (i ? 1 : 9) * channels * count;
+            juce::MemoryBlock zeros(sizeof(float) * (weights + count), true);
+            out->write(zeros.getData(), zeros.getSize());
+            channels = count;
+        }
+        out.reset();
+        expect(Yamnet::installed(settings)->layers.size() == 28, "installed fixture matches model dimensions");
+        auto archive = dir.getChildFile("manual-analyze.zip");
+        juce::ZipFile::Builder zip;
+        zip.addFile(sourceFile, 1, "One.wav");
+        zip.addFile(sourceFile, 1, "Two.wav");
+        auto compressed = archive.createOutputStream();
+        expect(compressed && zip.writeToStream(*compressed, nullptr), "create manual Analyze fixture");
+        compressed.reset();
+        auto opened = ui::openCached(Session{archive, true}, settings);
+        expect(opened.pending == 2 && !opened.session.trackRoot.exists(),
+               "installed classifier does not extract audio when opening a session");
+        AnalysisJob job(opened.session, settings, {});
+        while (!job.progress().done) juce::Thread::sleep(10);
+        auto warm = ui::openCached(opened.session, settings);
+        expect(job.progress().error.isEmpty() && warm.pending == 0 && warm.data.at("One.wav")["heard"].size() > 0,
+               "Analyze extracts, classifies and measures, then opening recalls the cached votes");
+        auto soundFile = settings.cache.getChildFile("analysis").getChildFile(
+            fileId(opened.session.trackRoot.getChildFile("One.wav")) + ".sound.json");
+        expect(soundFile.deleteFile() && ui::openCached(opened.session, settings).pending == 1 && !soundFile.exists(),
+               "a missing classification cache waits for Analyze even with cached measurements");
+    }
     auto heard = [](std::initializer_list<const char *> labels, std::initializer_list<float> values) {
         StringArray names;
         for (auto s : labels)

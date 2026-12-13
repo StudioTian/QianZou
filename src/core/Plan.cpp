@@ -634,7 +634,7 @@ void applyPlans(Review &r, const Session &session, const var &state) {
         propose(t, "edgeFade", props({{"enabled", true}, {"ms", 5}}), "5 ms ramp at a discontinuous file edge.",
                 {}, {});
         propose(t, "ultrasonic", props({{"enabled", true}, {"hz", 20000}}),
-                "Transition above 20 kHz when output rate exceeds 44.1 kHz.", {}, {});
+                "Low-pass transition above 20 kHz.", {}, {});
     }
     planDuiQi(r, session, state, raw);
     auto closeDrum=[](const Track& t) {

@@ -60,7 +60,7 @@ struct Session {
     var musicalAnalysis;
 };
 std::vector<Session> scanLibrary(const File &, const Settings &, const Cancel &cancel = {});
-// Supplying pendingExtraction inspects an archive without writing its missing or incomplete members.
+// With pendingExtraction, only list files and report missing archive members. Audio is opened during Analyze.
 juce::Result prepare(Session &, const Settings &, const Cancel &cancel = {}, StringArray *pendingExtraction = nullptr);
 
 struct Type {
@@ -82,7 +82,8 @@ String cleanName(const String &);
 String autoName(const String &, const Classification &);
 
 // Analysis objects contain only JSON types, so disk and freshly measured tracks share one representation.
-var cachedAnalysis(const File &, const File &cache);
+var cachedAnalysis(const File &, const File &cache, String *error = nullptr);
+var cacheAnalysisError(const File &, const File &cache, const String &error, juce::int64 size, juce::int64 mtime);
 var analyse(const File &, const File &cache, const Cancel &cancel = {});
 struct Warning {
     String name, action, detail;
@@ -114,6 +115,7 @@ File stateFile(const Settings &, const Session &);
 bool saveState(const File&,const var&);
 var readState(const Settings &, const Session &);
 bool saveWorkflow(const Settings &,const var &baseOptions,const var &editedOptions);
+void setTrackType(var &state, const Track &, int type, const String &version);
 bool saveDecisions(const File &stateFile, var &state, const String &track,
                    std::initializer_list<std::pair<juce::Identifier, var>> changes, const String &partner = {});
 

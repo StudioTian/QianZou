@@ -339,6 +339,12 @@ int cuHunRowBreak(const std::vector<HunYinQiChannel> &channels) {
     return best;
 }
 File renderedFolder(const Session &s, const var &state) {
+    auto last = state["lastRenderFolder"].toString();
+    if (File::isAbsolutePath(last)) {
+        auto folder = File(last);
+        if (juce::JSON::parse(folder.getChildFile("Report/report.json"))["sessionId"].toString() == fileId(s.source))
+            return folder;
+    }
     String dest = state["sessionOptions"]["render"]["destination"].toString();
     if (!File::isAbsolutePath(dest))
         return {};

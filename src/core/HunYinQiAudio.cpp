@@ -608,16 +608,14 @@ Review cuHunTracks(const var &manifest, const Review &source) {
 HunYinQiDesk cuHunDesk(const Review &r, const var &manifest, const var &saved) {
     auto base = manifest["desk"];
     HunYinQiDesk desk(r, base);
-    std::map<String, double> levels;
-    for (const auto &t : r.tracks)
-        levels[t.name] = t.data["rms"];
-    for (auto &c : desk.channels)
-        c.needsStart = !base["channels"].getProperty(c.id, {}).hasProperty("db");
-    desk.startFaders(levels);
+    const bool used = base.getProperty("opened", base.hasProperty("started") || base.hasProperty("channels"));
+    auto firstDesk = base["firstDesk"];
     for (auto &c : desk.channels) {
         auto entry = base["channels"].getProperty(c.id, {});
         auto edits = saved["channels"].getProperty(c.id, {});
-        c.db = edits.getProperty("db", c.db);
+        auto db = (bool)entry.getProperty("onDesk", true) ? entry["db"] : var{};
+        bool onFirstDesk = firstDesk.isArray() && firstDesk.getArray()->contains(c.id);
+        c.db = edits.getProperty("db", db.isVoid() ? var(used && !onFirstDesk ? -35. : 0.) : db);
         c.pan = edits.getProperty("pan", entry.getProperty("pan", c.pan));
         if(c.panLocked)c.pan=0;
         c.mute = edits.getProperty("mute", entry.getProperty("mute", c.copy));
@@ -973,7 +971,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                            std::max(1., rate / std::max(1., double(t.data["rate"]))));
     }
     auto signature = [&](const Group &group) {
-        String dep = "mix-f32-v4|" + String(rate) + "|" + prefs.humMethod + "|" + String(prefs.maxBoost) + "|" +
+        String dep = "mix-f32-v5|" + String(rate) + "|" + prefs.humMethod + "|" + String(prefs.maxBoost) + "|" +
                      fileId(s.source);
         for (auto *m : group.inputs) {
             auto f = s.trackRoot.getChildFile(m->sourceName());

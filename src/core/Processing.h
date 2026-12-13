@@ -70,7 +70,14 @@ Prepared prepareAudio(const Session &, const Track &, double rate, const Setting
 double requestedGain(const Audio &, double rate, const var &gain, double maxBoost);
 struct XiaoFengQiReading;
 struct XiaoGuoQiChuanJieResult;
-Levels finishAudio(Audio &, double rate, double &gainDb, double ceiling,const var& xiaoFengQi={},XiaoFengQiReading* reading=nullptr,const Track* track=nullptr,XiaoGuoQiChuanJieResult* fx=nullptr,const Cancel& cancel={},bool xiaoGuoQiChuanJieInputOnly=false);
+Levels finishAudio(Audio &, double rate, double &gainDb, double ceiling, const var &xiaoFengQi = {},
+                   XiaoFengQiReading *reading = nullptr, const Track *track = nullptr,
+                   XiaoGuoQiChuanJieResult *fx = nullptr, const Cancel &cancel = {},
+                   bool xiaoGuoQiChuanJieInputOnly = false);
+Levels processOutput(Audio &, double rate, double gainDb, double ceiling, const var &xiaoFengQi,
+                     XiaoFengQiReading *, const Track *, XiaoGuoQiChuanJieResult *, const Cancel &, bool inputOnly);
+double finalLevelTrim(const Levels &, const Track *, double ceiling);
+Levels applyFinalLevel(Audio &, double rate, double trim, const Levels &before);
 void writeWaveHeader(juce::OutputStream &, const juce::MemoryOutputStream &chunks, uint64_t dataBytes,
                      uint64_t frames);
 struct RenderOptions {
@@ -78,7 +85,12 @@ struct RenderOptions {
     int rate = 0, bits = 32;
     String quChuJingYinMode = "Clips";
     bool onlyChanged = true, reaper = true;
-    bool dawProject=true, cubase=false, liveSet=false, aaf=false, logic=false, protectEdits=true;
+    bool dawProject=true, cubase=true, liveSet=false, aaf=false, protectEdits=true;
+#if JUCE_MAC
+    bool logic = true;
+#else
+    bool logic = false;
+#endif
     double panLaw = -3;
     bool snapToGrid = false, drumMidi=true, spikes=false, click=false, levelEnvelope=true;
     std::optional<bool> splitParts;

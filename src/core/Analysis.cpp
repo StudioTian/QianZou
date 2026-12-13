@@ -279,12 +279,23 @@ std::vector<double> auditionSpectrum(const Audio &a) {
         p = powerDb(p / std::max(1, bins.frames));
     return bins.average;
 }
-var cachedAnalysis(const File &file, const File &cache) {
+var cacheAnalysisError(const File &file, const File &cache, const String &error, juce::int64 size, juce::int64 mtime) {
+    auto record = failure(error);
+    put(record, "version", ANALYSIS_VERSION);
+    put(record, "size", size);
+    put(record, "mtime", mtime);
+    saveJson(cacheFile(file, cache), record);
+    return record;
+}
+var cachedAnalysis(const File &file, const File &cache, String *error) {
     if (!file.existsAsFile())
         return {};
     auto v = juce::JSON::parse(cacheFile(file, cache));
     if (!v.isObject() || (int)v["version"] != ANALYSIS_VERSION || (juce::int64)v["size"] != file.getSize() ||
-        (juce::int64)v["mtime"] != file.getLastModificationTime().toMilliseconds() || (double)v["rate"] <= 0 ||
+        (juce::int64)v["mtime"] != file.getLastModificationTime().toMilliseconds())
+        return {};
+    if (error) *error = v["error"].toString();
+    if ((double)v["rate"] <= 0 ||
         (int)v["channels"] < 1 || v["pcmHash"].toString().length() != 64 || !v["waveMin"].isArray() ||
         !v["spectrum"].isArray() || !v["resonances"].isArray() || !v["sibilants"].isArray() ||
         !v["plosives"].isArray())
@@ -294,16 +305,17 @@ var cachedAnalysis(const File &file, const File &cache) {
 var analyse(const File &file, const File &cache, const Cancel &cancel) {
     if (auto hit = cachedAnalysis(file, cache); hit.isObject()) return hit;
     auto size = file.getSize(), mtime = file.getLastModificationTime().toMilliseconds();
+    auto unreadable = [&](String error) { return cacheAnalysisError(file, cache, error, size, mtime); };
     juce::AudioFormatManager formats;
     formats.registerBasicFormats();
     std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
-    if (!reader) return failure("Cannot decode audio");
+    if (!reader) return unreadable("Cannot decode audio");
     auto length = reader->lengthInSamples;
     int nc = (int)reader->numChannels, bits = (int)reader->bitsPerSample;
     double rate = reader->sampleRate;
     if (nc < 1 || nc > 64 || !std::isfinite(rate) || rate < 4000 || rate > 768000 || length < 0)
-        return failure("Unsupported channel count, sample rate or duration");
-    if (bits <= 0 || bits > 32) return failure("Unsupported " + String(bits) + "-bit audio encoding");
+        return unreadable("Unsupported channel count, sample rate or duration");
+    if (bits <= 0 || bits > 32) return unreadable("Unsupported " + String(bits) + "-bit audio encoding");
     int decimation = juce::roundToInt(rate / 2048), hop = juce::roundToInt(rate / 10);
     double lowStep = rate / decimation / 1024;
     double humStep = rate / decimation / humSize;
@@ -342,7 +354,7 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
         if (cancel && cancel()) return failure("Cancelled");
         int n = (int)std::min<juce::int64>(length - offset, blockSize);
         if (!reader->read(ptr.data(), nc, offset, n, false))
-            return failure("Audio read failed at sample " + String(offset));
+            return unreadable("Audio read failed at sample " + String(offset));
         std::fill_n(hopEnergy.begin(), n, 0.);
         std::fill_n(hopWeighted.begin(), n, 0.);
         for (int c = 0; c < nc; ++c) {
@@ -350,7 +362,7 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
             for (int i = 0; i < n; ++i) {
                 int raw = buffer[c][i];
                 double x = reader->usesFloatingPointData ? (double)std::bit_cast<float>(raw) : raw / 2147483648.;
-                if (!std::isfinite(x)) return failure("Non-finite audio at sample " + String(offset + i));
+                if (!std::isfinite(x)) return unreadable("Non-finite audio at sample " + String(offset + i));
                 decoded[i] = x == 0 ? 0 : x;
                 const auto idx = offset + i;
                 if (!c && idx == nextSig) {

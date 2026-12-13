@@ -468,13 +468,16 @@ bool musicInputsChanged(const Session &s, const Review &r) {
     return s.musicalAnalysis["inputKey"].toString() != trackSignature(r) ||
            s.musicalAnalysis["documentSignature"].toString() != documentSignature(s);
 }
-void analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state, const Cancel &cancel) {
+bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state, const Cancel &cancel, bool cacheOnly) {
     auto key = trackSignature(r);
     auto documents = documentSignature(s);
     if (s.musicalAnalysis["inputKey"].toString() == key && s.musicalAnalysis["documentSignature"].toString() == documents) {
         applyPlans(r, s, state);
-        return;
+        return true;
     }
+    auto file = prefs.cache.getChildFile("music").getChildFile(key + ".json");
+    auto analysis = juce::JSON::parse(file);
+    if (cacheOnly && !analysis.hasProperty("detected")) return false;
     auto docs = readDocuments(s);
     auto json = juce::JSON::toString(docs, true);
     auto documentId = String::toHexString(json.hashCode64());
@@ -484,8 +487,6 @@ void analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
     s.musicalAnalysis = inputs;
     applyPlans(r, s, state);
     std::erase_if(r.tracks, [](const Track& t){return t.parent.isNotEmpty();});
-    auto file = prefs.cache.getChildFile("music").getChildFile(key + ".json");
-    auto analysis = juce::JSON::parse(file);
     if (!analysis.hasProperty("detected")) {
         analysis = object();
         auto voices = object(), duiQiSettings = object();
@@ -509,7 +510,7 @@ void analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
         int trackIndex = 0;
         for (auto &t : r.tracks) {
             if (cancel && cancel())
-                return;
+                return false;
             auto &kind = types()[t.classification.type];
             int idx = trackIndex++;
             if (t.removed)
@@ -620,7 +621,7 @@ void analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
                 measure(*close, *t, x, false, nullptr);
         }
         if (cancel && cancel())
-            return;
+            return false;
         put(analysis, "duiQi", duiQiSettings);
         saveJson(file, analysis);
     }
@@ -630,5 +631,6 @@ void analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
     put(analysis, "documentId", documentId);
     s.musicalAnalysis = analysis;
     applyPlans(r, s, state);
+    return true;
 }
 } // namespace qianzou

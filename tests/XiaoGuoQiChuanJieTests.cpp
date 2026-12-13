@@ -343,6 +343,12 @@ int xiaoGuoQiChuanJieTests(const File &root) {
         maxErr = std::max(maxErr, std::abs(pcm[0][i] - aud.after[0][i]));
     expect(maxErr < 1e-6, "render equals FX audition");
     auto report = juce::JSON::parse(folder.getChildFile("Report/report.json"));
+    for (auto &t : tracks) {
+        auto channel = report["desk"]["channels"].getProperty(t.name, {});
+        expect(channel.hasProperty("db") && (double)channel["db"] == 0. &&
+                   (bool)channel["mute"] == t.parent.isNotEmpty(),
+               "copies created before opening the miniMix export muted at unity");
+    }
     expect(report["outputs"].size() == 3 && report["outputs"][1]["parent"].toString() == "Keys.wav" &&
                (int)report["outputs"][0]["xiaoGuoQiChuanJieLatencySamples"] == 32,
            "report identity and latency");

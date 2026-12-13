@@ -23,7 +23,8 @@ var musicalDecisions(const var &analysis, const var &state);
 var detectPulse(const std::vector<double> &onsets, double hop);
 String musicalKey(const std::array<double, 12> &chroma, const std::array<double, 12> &bass, double &confidence);
 var findSections(const std::vector<std::vector<double>> &features, double hop, BeatGrid);
-void analyseMusic(Session &, Review &, const Settings &, const var &state, const Cancel &cancel = {});
+bool analyseMusic(Session &, Review &, const Settings &, const var &state, const Cancel &cancel = {},
+                  bool cacheOnly = false);
 var measureDuiQi(const std::vector<double> &reference, const std::vector<double> &mic, double rate,
                      bool rotate);
 void applyMicDuiQi(Audio &, double rate, const var &parameters);

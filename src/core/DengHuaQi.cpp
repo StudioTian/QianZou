@@ -435,9 +435,9 @@ var dengHuaQiProposal(const Track &t, const String &preset, double fundamental) 
     put(v, "drum", type.family == "Drums and percussion");
     put(v, "protectHz", type.name == "Kick" ? std::max(130., fundamental * 1.5) : 0.);
     put(v, "quChiYin", voice && t.data["sibilants"].size() > 0);
-    put(v, "quChiYinDb", 5.5);
+    put(v, "quChiYinDb", 5.);
     put(v, "quPenMai", voice && t.data["plosives"].size() > 0);
-    put(v, "quPenMaiDb", 9.);
+    put(v, "quPenMaiDb", 10.);
     return v;
 }
 void updateDengHuaQiTrim(var &v, const var &d) {
@@ -510,7 +510,6 @@ void dengHuaQiWarnings(Track &t) {
         return w.name == "Sibilance" || w.name == "Plosives" || w.name == "Resonance";
     });
     auto op = t.plan["dengHuaQi"], v = value(op);
-    bool on = enabled(op) && (double)v["tone"] > 0;
     for (auto [key, label, switchKey, dbKey] : {std::tuple{"sibilants", NEEDS_TRANS("Sibilance"), "quChiYin", "quChiYinDb"},
                                                 {"plosives", NEEDS_TRANS("Plosives"), "quPenMai", "quPenMaiDb"},
                                                 {"resonances", NEEDS_TRANS("Resonance"), "gongZhenYiZhi", "gongZhenYiZhiDb"}}) {
@@ -535,7 +534,7 @@ void dengHuaQiWarnings(Track &t) {
         }
         if (!count)
             continue;
-        bool fixed = on && (bool)v[switchKey] && (double)v[dbKey] > 0;
+        bool fixed = enabled(op) && (!ring || (double)v["tone"] > 0) && (bool)v[switchKey] && (double)v[dbKey] > 0;
         String detail = String(count) + (ring ? " persistent peaks" : " events") + ", centre " +
                         String(sum / count, 0) + " Hz; strongest " + String((double)marks[worst]["hz"], 0) + " Hz";
         if (!ring)
@@ -550,17 +549,17 @@ void dengHuaQiWarnings(Track &t) {
     }
 }
 void applyDengHuaQi(Audio &a, double rate, const var &v, const var &d) {
-    if (!(bool)v["enabled"] || number(v, "tone", 100, 0, 150) == 0 || a.empty())
+    if (!(bool)v["enabled"] || a.empty())
         return;
     Response eq(v);
     if (std::any_of(eq.gains.begin(), eq.gains.end(), [](double x) { return std::abs(x) > 1.e-8; }))
         spectralFilter(a, rate, [&](double hz) { return amp(eq.db(hz)); });
-    if (v["gongZhenYiZhi"])
+    if (number(v, "tone", 100, 0, 150) > 0 && v["gongZhenYiZhi"])
         applyGongZhenYiZhi(a, rate, d["resonances"], number(v, "gongZhenYiZhiDb", 7, 0, 24), v["drum"], v["protectHz"]);
     if (v["voice"] && v["quChiYin"])
-        timedCut(a, rate, d["sibilants"], number(v, "quChiYinDb", 5.5, 0, 12), true);
+        timedCut(a, rate, d["sibilants"], number(v, "quChiYinDb", 5, 0, 12), true);
     if (v["voice"] && v["quPenMai"])
-        timedCut(a, rate, d["plosives"], number(v, "quPenMaiDb", 9, 0, 24), false);
+        timedCut(a, rate, d["plosives"], number(v, "quPenMaiDb", 10, 0, 24), false);
 }
 double xiaoFengQiCurve(double x, String c) { return bend(x, character(c)); }
 XiaoFengQiReading applyXiaoFengQi(Audio &a, double sr, const var &v, double ceiling) {

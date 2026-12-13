@@ -21,7 +21,7 @@ class OriginalPlayer final : private juce::AudioSource {
         transport.setSource(nullptr);
         readAhead.stopThread(-1);
     }
-    juce::Result select(const File &file) {
+    juce::Result select(const File &file, double knownDuration = -1) {
         stop();
         clip.store(nullptr);
         transport.setSource(nullptr);
@@ -31,17 +31,12 @@ class OriginalPlayer final : private juce::AudioSource {
         inRms = 0;
         outRms = 0;
         anchor = 0;
-        if (file == File{}) return juce::Result::ok();
-        std::unique_ptr<juce::AudioFormatReader> r(formats.createReaderFor(file));
-        if (!r) return juce::Result::fail("Cannot open " + file.getFileName() + " for playback");
-        auto rate = r->sampleRate;
-        source = std::make_unique<juce::AudioFormatReaderSource>(r.release(), true);
-        if (!readAhead.isThreadRunning()) readAhead.startThread();
-        transport.setSource(source.get(), 32768, &readAhead, rate);
-        return juce::Result::ok();
+        selectedFile = file;
+        cachedDuration = std::max(0., knownDuration);
+        return file != File{} && knownDuration < 0 ? openSource() : juce::Result::ok();
     }
     void seek(double seconds) {
-        anchor = juce::jlimit(0., transport.getLengthInSeconds(), seconds);
+        anchor = juce::jlimit(0., duration(), seconds);
         if (auto a = clip.load()) {
             if (anchor < a->start || anchor >= a->start + a->before[0].size() / a->rate) {
                 clipRunning = false;
@@ -75,8 +70,11 @@ class OriginalPlayer final : private juce::AudioSource {
             stop();
             return juce::Result::ok();
         }
-        if (!source)
-            return juce::Result::fail("Select a readable track");
+        if (!source) {
+            if (selectedFile == File{}) return juce::Result::fail("Select a readable track");
+            auto result = openSource();
+            if (result.failed()) return result;
+        }
         if (!devices) devices = makeDevices();
         if (!devices->getCurrentAudioDevice()) {
             auto error = devices->initialiseWithDefaultDevices(0, 2);
@@ -105,11 +103,22 @@ class OriginalPlayer final : private juce::AudioSource {
             return a->start + cursor.load() / a->rate;
         return playing() ? transport.getCurrentPosition() : anchor;
     }
-    double duration() const { return transport.getLengthInSeconds(); }
+    double duration() const { return source ? transport.getLengthInSeconds() : cachedDuration; }
     void setGain(double db) { gain = (float)std::pow(10., juce::jlimit(-24., 24., db) / 20.); }
     std::atomic<float> inPeak{}, inRms{}, outPeak{}, outRms{};
 
   private:
+    File selectedFile;
+    double cachedDuration = 0;
+    juce::Result openSource() {
+        std::unique_ptr<juce::AudioFormatReader> r(formats.createReaderFor(selectedFile));
+        if (!r) return juce::Result::fail("Cannot open " + selectedFile.getFileName() + " for playback");
+        auto rate = r->sampleRate;
+        source = std::make_unique<juce::AudioFormatReaderSource>(r.release(), true);
+        if (!readAhead.isThreadRunning()) readAhead.startThread();
+        transport.setSource(source.get(), 32768, &readAhead, rate);
+        return juce::Result::ok();
+    }
     AudioSnapshot<Audition> clip;
     std::atomic<bool> processed{},yinLiangPiPeiEnabled{},repeat{},clipRunning{};
     std::atomic<double> mix{},entryMix{},cursor{};

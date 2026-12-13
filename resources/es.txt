@@ -858,7 +858,7 @@ countries: ES
 "proposed shave" = "recorte propuesto"
 "VST3 effects run after WIDTH and before final level." = "Los efectos VST3 se aplican después de Anchura y antes del nivel final."
 "5 ms ramp at a discontinuous file edge." = "Rampa de 5 ms si el archivo empieza o termina con un salto."
-"Transition above 20 kHz when output rate exceeds 44.1 kHz." = "Transición por encima de 20 kHz cuando el sample rate de salida supera 44,1 kHz."
+"Low-pass transition above 20 kHz." = "Transición del filtro pasabajos por encima de 20 kHz."
 "Bypassed" = "En bypass"
 "No correction" = "Sin corrección"
 "Yes" = "Sí"

@@ -78,6 +78,7 @@ String addCopy(var &state, const Review &r, const Track &t, bool fx, bool stereo
     if (!channel.hasProperty("db"))
         put(channel, "db", -35.);
     put(channel, "mute", true);
+    put(channel, "onDesk", false);
     put(channel, "moved", true);
     put(channel, "link", "");
     put(channels, id, channel);

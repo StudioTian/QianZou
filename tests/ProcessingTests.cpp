@@ -1,4 +1,6 @@
 #include "core/Processing.h"
+#include "core/RenderMedia.h"
+#include "core/XiaoGuoQiChuanJie.h"
 #include "../tools/SnapshotSession.h"
 #include <iostream>
 #include <numbers>
@@ -108,6 +110,52 @@ void dsp() {
     boost = 20;
     m = finishAudio(tone, 48000, boost, -6);
     test(m.peak <= -5.9999, "final ceiling");
+    for (auto rate : {44100, 48000, 88200, 96000}) {
+        for (auto hz : {19500, 21900}) {
+            auto band = signal(rate, .25, [hz](double t) { return .2 * std::sin(tau * hz * t); });
+            double before = rms(band, 2048, band[0].size() - 2048), db = 0.;
+            finishAudio(band, rate, db, 0.);
+            double loss = before - rms(band, 2048, band[0].size() - 2048);
+            test(hz == 19500 ? std::abs(loss) < .01 : loss > 35., "ultrasonic transition at " + String(rate));
+        }
+    }
+    Track track;
+    track.plan = object();
+    put(track.plan, "gain", gain);
+    auto chain = xiaoGuoQiChuanJieDefaults(), op = object();
+    put(chain, "enabled", true);
+    put(chain, "inputMode", "Track level");
+    put(chain, "gainIn", -14.);
+    put(chain, "plugins", juce::Array<var>{baoHeQiSlot()});
+    put(op, "value", chain);
+    put(track.plan, "xiaoGuoQiChuanJie", op);
+    for (auto mode : {"RMS", "LUFS", "PEAK"}) {
+        put(v, "measure", mode);
+        auto audio = signal(48000, 1.5, [](double t) {
+            auto edge = std::clamp(50. * std::min(t, 1.5 - t), .1, 1.);
+            return .2 * edge * std::cos(tau * 1000 * t);
+        });
+        double db = 0.;
+        auto levels = finishAudio(audio, 48000, db, -6., {}, nullptr, &track);
+        double actual = String(mode) == "RMS" ? levels.rms : String(mode) == "LUFS" ? levels.integrated : levels.peak;
+        test(std::abs(actual + 18.) < .08 && levels.peak <= -6. && audio[0].front() == 0. && audio[0].back() == 0.,
+             "printed chain restores " + String(mode) + " target before edge fades, measured " + String(actual, 3));
+    }
+    put(v, "target", -1.);
+    auto capped = signal(48000, 1., [](double t) { return .02 * std::sin(tau * 1000 * t); });
+    double db = 0.;
+    test(std::abs(finishAudio(capped, 48000, db, -6., {}, nullptr, &track).peak + 6.) < .05,
+         "true peak ceiling limits post-chain makeup");
+    put(chain, "enabled", false);
+    auto bypass = signal(48000, 1., [](double t) { return .02 * std::sin(tau * 1000 * t); });
+    db = 0.;
+    test(finishAudio(bypass, 48000, db, -6., {}, nullptr, &track).peak < -32. && db == 0.,
+         "bypassed chain leaves level below ceiling alone");
+    auto edgePeak = signal(48000, 1., [](double t) { return .12 * std::sin(tau * 1000 * t); });
+    edgePeak[0].front() = .95;
+    db = 0.;
+    auto edgeLevels = finishAudio(edgePeak, 48000, db, -6.);
+    test(db < -4. && edgeLevels.peak < -20., "an edge peak limits gain before the fade removes it");
     std::cout << "M2 DSP passed; resampler sweep rejection " << rejection << " dB\n";
 }
 void names() {
@@ -203,6 +251,17 @@ int processingTests(const File &root) {
     auto first = renderSession(s, r, settings, opts);
     test(first.written >= 14, "fixture render");
     auto report = juce::JSON::parse(first.folder.getChildFile("Report/report.json"));
+    {
+        auto options = object(), render = object();
+        auto elsewhere = root.getChildFile("Other renders").getFullPathName();
+        put(render, "destination", elsewhere);
+        put(options, "render", render);
+        test(saveWorkflow(settings, {}, options), "switch global destination");
+        auto reopened = readState(settings, s);
+        test(reopened["sessionOptions"]["render"]["destination"].toString() == elsewhere &&
+                 renderedFolder(s, reopened) == first.folder,
+             "reopening recalls this session's successful render and offers the latest global destination");
+    }
     auto row = report["outputs"][0];
     auto file = first.folder.getChildFile(row["path"].toString());
     auto original = juce::SHA256(file);

@@ -426,6 +426,9 @@ int musicTests(const File &root) {
         put(bv, "duiQi", override);
         put(user, "BV.wav", bv);
         planDuiQi(vocals, group, user, false);
+        check((double)value(vocals.tracks[0].plan["duiQi"])["tolerance"] == 10. &&
+                  (double)value(vocals.tracks[1].plan["duiQi"])["tolerance"] == 10.,
+              "lead vocal double leaves offsets within 10 ms alone");
         check(!enabled(vocals.tracks[0].plan["duiQi"]) && enabled(vocals.tracks[1].plan["duiQi"]) &&
                   value(vocals.tracks[3].plan["duiQi"])["guide"].toString() == "BV.wav",
               "guide stays put and doubles follow their own part");

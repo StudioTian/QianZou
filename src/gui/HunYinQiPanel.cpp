@@ -699,7 +699,8 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
             auto prior = saved["sessionId"] == manifest["sessionId"] ? saved : state["cuHun"];
             auto deskManifest = object();
             overlayProperties(deskManifest, manifest);
-            if (state["hunYinQi"].isObject()) put(deskManifest, "desk", state["hunYinQi"]);
+            auto mini = state["hunYinQi"];
+            if (mini.hasProperty("started") || (bool)mini["opened"]) put(deskManifest, "desk", mini);
             auto desk = cuHunDesk(review, deskManifest, prior);
             if (prior.hasProperty("monitorReference") && prior["renderReference"] == manifest["referencePath"])
                 desk.reference = prior["monitorReference"].toString();
@@ -1493,7 +1494,6 @@ void HunYinQiPanel::trackMenu(int i) {
     if (!t)
         return;
     auto self = SafePointer<HunYinQiPanel>(this);
-    auto id = t->sourceName(), partner = t->partner;
     juce::PopupMenu m;
     for(bool fx:{false,true})for(bool stereo:{true,false})m.addItem(String(fx?"FX ":"Duplicate ")+(stereo?"stereo":"mono"),[self,i,fx,stereo]{
         if(!self)return;auto* t=self->track(i);if(!t)return;auto saved=self->desk.save();put(self->draft,"hunYinQi",saved);
@@ -1508,15 +1508,14 @@ void HunYinQiPanel::trackMenu(int i) {
         if (self && self->strips.contains(i))
             self->strips[i]->renameTape();
     });
-    m.addSubMenu("Change type", typeMenu(t->classification, [self, id, partner](int type, String version) {
-                     if (self) {
-                         for (auto &name : StringArray{id, partner})
-                             if (name.isNotEmpty()) {
-                                 self->write(name, "type", types()[type].name);
-                                 self->write(name, "version", version);
-                             }
-                         self->refreshReview();
-                     }
+    m.addSubMenu("Change type", typeMenu(t->classification, [self, id=t->sourceName()](int type, String version) {
+                     if (!self) return;
+                     for (auto &track : self->review.tracks)
+                         if (track.name == id) {
+                             setTrackType(self->draft, track, type, version);
+                             self->refreshReview();
+                             break;
+                         }
                  }));
     m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(strips.at(i).get()).withMousePosition());
 }

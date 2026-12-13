@@ -427,7 +427,12 @@ void analysisTests(const File &root) {
     for (const auto &name : zipped.tracks)
         require(analyse(zipped.trackRoot.getChildFile(name), s.cache).hasProperty("pcmHash"),
                 "Cache archive track");
-    require(ui::openCached(zipped, s).pending == 0, "Previously extracted archive opens from analysis cache");
+    require(ui::openCached(zipped, s).pending > 0 && !s.cache.getChildFile("music").exists(),
+            "Cached track measurements do not start missing music analysis on open");
+    AnalysisJob archiveJob(zipped, s, object());
+    while (!archiveJob.progress().done) juce::Thread::sleep(10);
+    require(archiveJob.progress().error.isEmpty() && ui::openCached(zipped, s).pending == 0,
+            "Previously analysed archive opens from its complete cache");
     auto damaged = zipped.trackRoot.getChildFile("Audio/Lead.wav");
     require(damaged.appendData("x", 1), "Simulate an incomplete extraction cache entry");
     auto cachePreview = ui::openCached(zipped, s);
@@ -438,9 +443,9 @@ void analysisTests(const File &root) {
     auto session = find(folder);
     auto preview = ui::openCached(session, s);
     require(preview.pending > 0 && preview.data.count(sine.getFileName()) &&
-                preview.session.unreadable.count("Bad.wav") && preview.result.tracks.empty() &&
+                preview.session.unreadable.empty() && preview.result.tracks.empty() &&
                 preview.estimatedSeconds > 0,
-            "Preview distinguishes cached, pending and unreadable tracks");
+            "Opening lists uncached audio without probing its header");
     require(session.notes.size() == 1 && session.references.size() == 1, "Readme and reference listing");
     auto late = writeWav(folder, "Late delivery", 1, 0.5, tone);
     AnalysisJob job(session, s, object());
@@ -487,8 +492,39 @@ void analysisTests(const File &root) {
                 return r.track == inverted.getFileName() && r.warning.name == "OUT Ø"_js && !r.warning.checked;
             }), "Preserve earlier unticked polarity warning");
     auto cachedSession = ui::openCached(session, s);
-    require(cachedSession.pending == 0 && cachedSession.result.tracks.size() == job.result.tracks.size(),
+    require(cachedSession.pending == 0 && cachedSession.session.unreadable.count("Bad.wav") &&
+                cachedSession.result.tracks.size() == job.result.tracks.size(),
             "Fully measured session opens directly from cache");
+    {
+        const auto &mic = *std::find_if(job.result.tracks.begin(), job.result.tracks.end(),
+                                        [&](auto &t) { return t.name == left.getFileName(); });
+        auto edited = object(), entry = object(), mix = object(), channels = object(), fader = object();
+        for (auto key : {"zaoYinMen", "dengHuaQi", "xiaoGuoQiChuanJie", "duiQi", "gain", "dc"})
+            put(entry, key, object());
+        put(entry, "handName", "Wide Left");
+        put(edited, mic.name, entry);
+        put(edited, mic.partner, entry.clone());
+        put(fader, "db", -7.);
+        put(fader, "pan", -.7);
+        put(fader, "mute", true);
+        put(channels, mic.name, fader);
+        put(mix, "channels", channels);
+        put(edited, "hunYinQi", mix);
+        setTrackType(edited, mic, mic.classification.type, mic.classification.version);
+        require(edited[juce::Identifier(mic.name)]["duiQi"].isObject(), "confirming the same type keeps manual settings");
+        setTrackType(edited, mic, findType("Snare"), "Top");
+        auto rebuilt = review(session, job.measurements, s.aliases, edited);
+        for (auto &t : rebuilt.tracks)
+            if (t.name == mic.name || t.name == mic.partner) {
+                require(t.classification.type == findType("Snare") && t.classification.version == "Top" &&
+                            edited[juce::Identifier(t.name)]["handName"].toString() == "Wide Left",
+                        "type correction applies to the stereo pair and preserves names");
+                for (auto key : {"zaoYinMen", "dengHuaQi", "xiaoGuoQiChuanJie", "duiQi", "gain", "dc"})
+                    require(t.plan[key]["user"].isVoid(), "new type uses the proposal for " + String(key));
+            }
+        require(ui::sameDecision(rebuilt.mix["channels"][juce::Identifier(mic.name)], fader),
+                "changing type preserves mix fader, pan and mute");
+    }
     auto all = ui::trackRows(job.result, false), active = ui::trackRows(job.result, true);
     require(all.size() == job.result.tracks.size() && active.size() < all.size(),
             "Hide inactive filters excluded tracks");

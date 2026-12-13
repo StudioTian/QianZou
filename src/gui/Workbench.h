@@ -118,6 +118,7 @@ class Workbench final : public juce::Component, private juce::Timer {
     juce::Component::SafePointer<juce::DialogWindow> aiWindow;
     void setTheme(const String &name);
     void editType(const String &);
+    bool changeType(const String &, int, const String &);
     void learnWord(const String &, const String &);
     juce::PopupMenu makeTrackMenu(const String&);
     void trackMenu(const String &);

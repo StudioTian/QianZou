@@ -110,18 +110,25 @@ int dengHuaQiTests(const File &root) {
     writeWave(dir.getChildFile(t.name), vox);
     t.data = analyse(dir.getChildFile(t.name), settings.cache);
     auto de = dengHuaQiProposal(t, "Standard");
+    check((double)de["quChiYinDb"] == 5. && (double)de["quPenMaiDb"] == 10., "factory vocal reduction depths");
     check(t.data["sibilants"].size() > 0 && (bool)de["quChiYin"], "measured sibilance proposal");
     check(t.data["plosives"].size() > 0 && (bool)de["quPenMai"], "measured plosive proposal");
     for (auto k : {"autolow", "automid", "autohigh"})
         put(de, k, 0.);
     put(de, "gongZhenYiZhi", false);
     put(de, "tone", 0.);
-    auto muted = vox;
-    applyDengHuaQi(muted, rate, de, t.data);
-    check(muted == vox, "Tone 0 exact bypass including vocal dynamics");
+    put(de, "fix", 0.);
+    auto vocalsOnly = vox;
+    applyDengHuaQi(vocalsOnly, rate, de, t.data);
+    put(de, "enabled", false);
+    auto untouched = vox;
+    applyDengHuaQi(untouched, rate, de, t.data);
+    check(untouched == vox, "Disabling EQ bypasses both vocal corrections");
+    put(de, "enabled", true);
     put(de, "tone", 100.);
     auto clean = vox;
     applyDengHuaQi(clean, rate, de, t.data);
+    check(clean == vocalsOnly, "Zero Tone and Fix retain both vocal event corrections");
     double essLoss = band(clean, 7100, .47, .59) - band(vox, 7100, .47, .59),
            boomLoss = band(clean, 66, 1.16, 1.25) - band(vox, 66, 1.16, 1.25);
     check(essLoss < -4., "sibilant attenuation " + String(essLoss, 2));

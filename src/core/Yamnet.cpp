@@ -179,15 +179,20 @@ std::vector<float> Yamnet::predict(Activation x, const Trace &trace, const Cance
     }
     return {};
 }
-var soundAnalysis(const File &file, const File &cache, const Yamnet &net, const Cancel &cancel) {
-    if (net.layers.empty())
-        return {};
+var cachedSoundAnalysis(const File &file, const File &cache, const Yamnet &net) {
     auto path = cache.getChildFile("analysis").getChildFile(fileId(file) + ".sound.json");
     auto size = file.getSize(), mtime = file.getLastModificationTime().toMilliseconds();
     auto saved = juce::JSON::parse(path);
     if (saved["model"].toString() == net.fingerprint && (int)saved["version"] == ANALYSIS_VERSION &&
         (juce::int64)saved["size"] == size && (juce::int64)saved["mtime"] == mtime && saved["heard"].isArray())
         return saved["heard"];
+    return {};
+}
+var soundAnalysis(const File &file, const File &cache, const Yamnet &net, const Cancel &cancel) {
+    if (net.layers.empty())
+        return {};
+    auto size = file.getSize(), mtime = file.getLastModificationTime().toMilliseconds();
+    if (auto heard = cachedSoundAnalysis(file, cache, net); heard.isArray()) return heard;
     juce::AudioFormatManager fm;
     fm.registerBasicFormats();
     std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(file));
@@ -263,7 +268,7 @@ var soundAnalysis(const File &file, const File &cache, const Yamnet &net, const 
     put(v, "size", size);
     put(v, "mtime", mtime);
     put(v, "heard", heard);
-    saveJson(path, v);
+    saveJson(cache.getChildFile("analysis").getChildFile(fileId(file) + ".sound.json"), v);
     return heard;
 }
 } // namespace qianzou

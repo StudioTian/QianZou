@@ -350,7 +350,8 @@ void planDuiQi(Review &r, const Session &s, const var &state, bool raw) {
                     guides.add(other.name);
             put(v, "guides", var(guides));
             put(v, "amount", 100.);
-            put(v, "tolerance", 14.);
+            bool leadPart = kind.name.startsWith("Lead vocal") || (guide.isNotEmpty() && guide == lead);
+            put(v, "tolerance", leadPart ? 10. : 14.);
             put(v, "offered", true);
             put(v, "enabled", !raw && guide.isNotEmpty());
             auto op = operation(v, entry, "Syllable attacks and releases compared with the guide.");

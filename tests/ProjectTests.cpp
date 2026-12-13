@@ -123,6 +123,7 @@ void stereoDelivery(const File &root, const Settings &settings, Checks &check) {
     RenderOptions o;
     o.destination = root.getChildFile("Stereo projects");
     o.aaf = o.liveSet = true;
+    o.logic = false;
     o.reaper = false;
     auto folder = renderSession(s, r, settings, o).folder;
     auto meta = juce::JSON::parse(folder.getChildFile("Report/report.json"));
@@ -205,7 +206,12 @@ int projectTests(const File &root, const Session &session, Review review, const 
     review.cuHun = desk;
     RenderOptions o;
     o.destination = root.getChildFile("Project delivery");
-    o.cubase = true;
+    check(o.cubase, "Cubase Track Archive is the default DAWproject target");
+#if JUCE_MAC
+    check(o.logic, "Logic is the default AAF target on macOS");
+#else
+    check(!o.logic, "Pro Tools is the default AAF target outside macOS");
+#endif
     o.splitParts = true;
     o.snapToGrid = true;
     setLanguage("es");
@@ -258,6 +264,7 @@ int projectTests(const File &root, const Session &session, Review review, const 
               dest.getChildFile(title + " - tiaoPingQi (new render).xml").existsAsFile(),
           "modified Cubase archive protected");
     o.aaf = o.liveSet = true;
+    o.logic = false;
     renderSession(session, review, settings, o);
     meta = report();
     check((int)meta["bits"] == 24, "Pro Tools PCM forced to 24 bit");

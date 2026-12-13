@@ -36,6 +36,7 @@ struct Item {
     XiaoFengQiReading clip;
     XiaoGuoQiChuanJieResult fx;
     Ride ride; Audio dry;
+    double finalTrim = 0;
 };
 String gainLink(const Track &t) {
     auto g = value(t.plan["gain"]);
@@ -49,6 +50,14 @@ String gainLink(const Track &t) {
             if (w.name == "L/R pair" && w.detail.contains("Likely stereo pair"))
                 source = std::min(t.name, t.partner);
     return source.isEmpty() ? String{} : source + "|" + g["measure"].toString() + "|" + g["target"].toString();
+}
+String finalGainLink(const Track &t) {
+    auto chain = value(t.plan["xiaoGuoQiChuanJie"]);
+    if (!(bool)chain["enabled"] || !chain["plugins"].size()) return gainLink(t);
+    auto gain = value(t.plan["gain"]);
+    if (!enabled(t.plan["gain"]) || gain["measure"].toString() == "Off") return {};
+    return t.sourceGroup + "|" + gain["measure"].toString() + "|" + gain["target"].toString() + "|" +
+           juce::JSON::toString(chain, true);
 }
 std::vector<Item> processGroup(const Session &session, const Review &review,
                                const std::vector<const Track *> &group, const Settings &settings, double rate,
@@ -155,7 +164,9 @@ std::vector<Item> processGroup(const Session &session, const Review &review,
         for (auto *mic : mics)
             mic->gain = mics.front()->gain;
     for (auto &item : items) {
-        item.levels = finishAudio(item.p.audio, rate, item.gain, value(item.t->plan["gain"])["ceiling"],item.t->plan["xiaoFengQi"],&item.clip,item.t,&item.fx,cancel,xiaoGuoQiChuanJieInputOnly);
+        item.levels = processOutput(item.p.audio, rate, item.gain, value(item.t->plan["gain"])["ceiling"],
+                                    item.t->plan["xiaoFengQi"], &item.clip, item.t, &item.fx, cancel,
+                                    xiaoGuoQiChuanJieInputOnly);
         double tail = xiaoGuoQiChuanJieTailSeconds(value(item.t->plan["xiaoGuoQiChuanJie"]));
         if (!xiaoGuoQiChuanJieInputOnly && enabled(item.t->plan["xiaoGuoQiChuanJie"]) && !item.p.clips.empty()) {
             std::vector<Clip> sounding;
@@ -171,9 +182,6 @@ std::vector<Item> processGroup(const Session &session, const Review &review,
         }
     }
     for (auto &[key, mics] : linked) {
-        double common = mics.front()->gain;
-        for (auto *mic : mics)
-            common = std::min(common, mic->gain);
         // Linked mics keep their relative level, including peak makeup from the clipper.
         if ((bool)value(mics.front()->t->plan["gain"])["sameMics"]) {
             double sharedMakeup = std::numeric_limits<double>::max();
@@ -190,15 +198,21 @@ std::vector<Item> processGroup(const Session &session, const Review &review,
                     mic->levels = measure(mic->p.audio, rate);
                 }
         }
-        for (auto *mic : mics)
-            if (mic->gain > common) {
-                double multiplier = std::pow(10., (common - mic->gain) / 20);
-                for (auto &ch : mic->p.audio)
-                    for (auto &x : ch)
-                        x *= multiplier;
-                mic->gain = common;
-                mic->levels = measure(mic->p.audio, rate);
-            }
+    }
+    if (xiaoGuoQiChuanJieInputOnly) return items;
+    std::map<String, double> commonTrim;
+    for (auto &item : items) {
+        item.finalTrim = finalLevelTrim(item.levels, item.t, value(item.t->plan["gain"])["ceiling"]);
+        auto key = finalGainLink(*item.t);
+        if (key.isEmpty()) continue;
+        auto [it, added] = commonTrim.emplace(key, item.finalTrim);
+        if (!added) it->second = std::min(it->second, item.finalTrim);
+    }
+    for (auto &item : items) {
+        auto linkedTrim = commonTrim.find(finalGainLink(*item.t));
+        auto trim = linkedTrim == commonTrim.end() ? item.finalTrim : linkedTrim->second;
+        item.gain += trim;
+        item.levels = applyFinalLevel(item.p.audio, rate, trim, item.levels);
     }
     for (auto &item : items)
         if (!item.dry.empty()) {
@@ -605,7 +619,7 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
     for (auto &[group, tracks] : groups) {
         check(!cancel || !cancel(), "Cancelled");
         String formatKey =
-            "QianZou-M6-1|" + String((int)(envelope))+"|" + String(rate) + "|" + String(o.bits) + "|" + String((juce::int64)length) + "|" + String((juce::int64)padding);
+            "QianZou-M6-2|" + String((int)(envelope))+"|" + String(rate) + "|" + String(o.bits) + "|" + String((juce::int64)length) + "|" + String((juce::int64)padding);
         std::map<String, String> own, linked;
         String strips;
         bool bake = !editable || o.quChuJingYinMode != "Clips";
@@ -625,6 +639,8 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
                                        juce::JSON::toString(stages, true) + settings.humMethod);
             }
             if (auto link = gainLink(*t); link.isNotEmpty())
+                linked[link] += "|" + own[t->name];
+            if (auto link = finalGainLink(*t); link.isNotEmpty() && link != gainLink(*t))
                 linked[link] += "|" + own[t->name];
             auto file = s.trackRoot.getChildFile(t->sourceName());
             check(file.getSize() == (juce::int64)t->data["size"] &&
@@ -647,6 +663,8 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
             check(!f.exists() || old.count(key) || (oldAssets.count(key) && juce::SHA256(f).toHexString()==oldAssets.at(key)), "Unmanaged file already exists: " + path);
             auto dependencies = formatKey + "|" + own[t->name] + "|" + colourFor(types()[t->classification.type].family);
             if (auto link = gainLink(*t); link.isNotEmpty())
+                dependencies += linked[link] + strips;
+            if (auto link = finalGainLink(*t); link.isNotEmpty() && link != gainLink(*t))
                 dependencies += linked[link] + strips;
             if (enabled(t->plan["quChuJingYin"]))
                 dependencies += strips + String((int)bake);
@@ -906,8 +924,14 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
     put(meta, "outputs", rows);
     put(meta, "rate", rate);
     put(meta, "lengthSamples", (juce::int64)length);
-    put(meta, "desk", review.mix);
     auto deskState = review.mix.isObject() ? review.mix.clone() : object();
+    // Copies can have channel entries before the miniMix has ever been opened.
+    put(deskState, "opened", review.mix.getProperty("opened", review.mix.hasProperty("started")));
+    if (!(bool)deskState["opened"])
+        if (auto *entries = deskState["channels"].getDynamicObject())
+            for (auto &p : entries->getProperties())
+                if (auto *channel = p.value.getDynamicObject()) channel->removeProperty("db");
+    put(meta, "desk", deskState);
     auto mixValues = cuHunState(cuHunDesk(cuHunTracks(meta, review), meta, review.cuHun));
     put(deskState, "channels", mixValues["channels"]);
     put(deskState, "master", mixValues["master"]);
@@ -1144,6 +1168,10 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
                   "Cannot archive " + from.getFileName());
             moved.emplace_back(to, from);
         }
+        auto location = object();
+        put(location, "folder", result.folder.getFullPathName());
+        check(saveJson(stateFile(settings, s).withFileExtension(".render.json"), location),
+              "Could not save session state");
     } catch (...) {
         for (auto &[to, from] : moved)
             to.moveFileTo(from);

@@ -22,6 +22,7 @@ struct Yamnet {
     std::vector<float> predict(Activation patch, const Trace &trace = {}, const Cancel &cancel = {}) const;
 };
 var heardTypes(const StringArray &classes, std::span<const float> scores);
+var cachedSoundAnalysis(const File &, const File &cache, const Yamnet &);
 var soundAnalysis(const File &, const File &cache, const Yamnet &, const Cancel &cancel);
 void applySoundTypes(Review &, const var &state);
 String heardDescription(const Track &);
