@@ -1,2 +1,4 @@
 # JUCE 8.0.15 bundles libFLAC, which offsets a null workspace pointer when escape coding is off and never dereferences it. Remove when JUCE updates libFLAC.
 pointer-overflow:stream_encoder.c
+# At the last band, libvorbis reads noiseoff[j][17] with an interpolation weight of zero. Remove when JUCE updates libvorbis.
+bounds:juce::OggVorbisNamespace::_vp_psy_init

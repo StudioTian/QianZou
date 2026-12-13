@@ -78,7 +78,7 @@ jobs:
         env:
           ASAN_OPTIONS: halt_on_error=1:log_path=${{ runner.temp }}/sanitizer
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1:suppressions=${{ github.workspace }}/tools/ubsan.supp:log_path=${{ runner.temp }}/sanitizer
-          TSAN_OPTIONS: halt_on_error=1:log_path=${{ runner.temp }}/sanitizer
+          TSAN_OPTIONS: halt_on_error=1:suppressions=${{ github.workspace }}/tools/tsan.supp:log_path=${{ runner.temp }}/sanitizer
         run: |
           xvfb-run -a "$BUILD_DIR/qianzou_tests"
           xvfb-run -a "$BUILD_DIR/qianzou_stress" --tracks 32 --seconds 4 --ci --no-timing-limits

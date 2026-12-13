@@ -1,0 +1,2 @@
+# JUCE 8.0.15 leaves entryMutex locked when the message thread already owns the message-manager lock.
+mutex:juce::MessageManager::Lock::~Lock
