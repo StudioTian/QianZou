@@ -1187,8 +1187,7 @@ int mixerStressChecks(const File &root, String only) {
                 "short effect tail doubles resident lane storage");
     });
     run("hosted effect storage", [&] {
-        auto bundle = File::getSpecialLocation(File::currentExecutableFile)
-                          .getSiblingFile("QianZouProbe_artefacts/Release/VST3/QianZouProbe.vst3");
+        auto bundle = fixture::vst3Bundle("QianZouProbe");
         auto scan = scanVst(bundle, s.prefs);
         require(scan["entries"].size() > 0, "cannot load probe");
         auto chain = xiaoGuoQiChuanJieDefaults();

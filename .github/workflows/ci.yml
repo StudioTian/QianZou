@@ -26,3 +26,63 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
           session-only-keys: 'true'
+  sanitizer:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    env:
+      BUILD_DIR: build/${{ matrix.sanitizer }}
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/cache@v4
+        id: juce
+        with:
+          path: external/JUCE
+          key: juce-source-${{ runner.os }}-8.0.15-v1
+      - uses: actions/checkout@v4
+        if: steps.juce.outputs.cache-hit != 'true'
+        with:
+          repository: juce-framework/JUCE
+          ref: '8.0.15'
+          path: external/JUCE
+          persist-credentials: false
+      - name: Linux build and test dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y ninja-build ccache pkg-config xvfb xauth fonts-noto-cjk fonts-noto-core \
+            libasound2-dev libfreetype6-dev libfontconfig1-dev libx11-dev libxext-dev libxinerama-dev \
+            libxrandr-dev libxcursor-dev libxcomposite-dev libgl1-mesa-dev libcurl4-openssl-dev libsecret-1-dev p7zip-full
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: sanitizer-ccache-${{ runner.os }}-x64-${{ matrix.sanitizer }}-${{ github.sha }}
+          restore-keys: sanitizer-ccache-${{ runner.os }}-x64-${{ matrix.sanitizer }}-
+      - name: Build with ${{ matrix.sanitizer }} sanitizer
+        run: |
+          cmake --preset linux-x64 -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DQIANZOU_SANITIZE=${{ matrix.sanitizer }} -DQIANZOU_USE_LIBSECRET=OFF
+          cmake --build "$BUILD_DIR" --target QianZou qianzou_tests qianzou_stress
+      - name: Run tests and mixer stress
+        env:
+          ASAN_OPTIONS: halt_on_error=1:log_path=${{ runner.temp }}/sanitizer
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1:suppressions=${{ github.workspace }}/tools/ubsan.supp:log_path=${{ runner.temp }}/sanitizer
+          TSAN_OPTIONS: halt_on_error=1:log_path=${{ runner.temp }}/sanitizer
+        run: |
+          xvfb-run -a "$BUILD_DIR/qianzou_tests"
+          xvfb-run -a "$BUILD_DIR/qianzou_stress" --tracks 32 --seconds 4 --ci --no-timing-limits
+      - name: Check sanitizer reports including child processes
+        if: always()
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/sanitizer.*)
+          if (( ${#reports[@]} )); then
+            cat "${reports[@]}"
+            exit 1
+          fi

@@ -28,6 +28,7 @@ struct Limits {
 
 struct StressTiming {
     bool sharedRunner = false;
+    bool enforceLimits = true;
     bool within(double wall, double cpu, double limit, double wallBackstop) const {
         return wall <= limit || (sharedRunner && cpu <= limit && wall <= wallBackstop);
     }
@@ -57,7 +58,7 @@ struct CallbackTiming {
     }
 
     template <class Maximum> void check(StressTiming mode, Maximum maximum) const {
-        if (!count) return;
+        if (!count || !mode.enforceLimits) return;
         maximum("mean_wall_ratio", totalWall / totalPeriod, target);
         maximum("worst_wall_ratio", worstWall, mode.sharedRunner ? 3. : target);
         if (mode.sharedRunner) {

@@ -502,7 +502,7 @@ class SnapshotCapture final : private juce::Timer {
             if(!mix){
                 auto& r=w.opened.result;auto* t=w.track("SN Top.wav");require(t!=nullptr,"Missing snare fixture");
                 auto next=w.opened.state.clone();addCopy(next,r,*t,false,false);auto id=addCopy(next,r,*t,true,true);
-                auto bundle=File::getSpecialLocation(File::currentExecutableFile).getSiblingFile("QianZouProbe_artefacts/Release/VST3/QianZouProbe.vst3");
+                auto bundle=fixture::vst3Bundle("QianZouProbe");
                 auto record=scanVst(bundle,w.settings);require(record["entries"].size()==1,"Fixture scan: "+record["error"].toString());
                 auto chain=xiaoGuoQiChuanJieDefaults();put(chain,"enabled",true);put(chain,"name","Parallel colour");auto slot=record["entries"][0].clone();put(slot,"os",2);
                 auto values=object();for(int i=0;i<slot["parameters"].size();++i){auto p=slot["parameters"][i];if(p["name"].toString()=="Drive")put(values,p["id"].toString(),.35);}

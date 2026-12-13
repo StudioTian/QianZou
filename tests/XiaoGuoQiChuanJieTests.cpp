@@ -1,6 +1,7 @@
 #include "core/XiaoGuoQiChuanJie.h"
 #include "core/HunYinQi.h"
 #include "CompoundReader.h"
+#include "../tools/SnapshotSession.h"
 #include <iostream>
 #include <numbers>
 using namespace qianzou;
@@ -32,16 +33,12 @@ int xiaoGuoQiChuanJieTests(const File &root) {
         expect(module.appendData("v2", 2) && xiaoGuoQiChuanJieSignature(chain) != signature,
                "an in-place update of the module invalidates the render cache");
     }
-    auto bundle = [](String n) {
-        return File::getSpecialLocation(File::currentExecutableFile)
-            .getSiblingFile(n + "_artefacts/Release/VST3/" + n + ".vst3");
-    };
-    auto earlyExit = scanVst(bundle("QianZouProbe"), settings, true, "qianzou_exit_before_ready");
+    auto earlyExit = scanVst(fixture::vst3Bundle("QianZouProbe"), settings, true, "qianzou_exit_before_ready");
     expect(earlyExit["error"].toString().startsWith("qianzou_exit_before_ready failed during startup:") &&
                !bool(earlyExit["blacklisted"]) && !earlyExit["entries"].size(),
            "helper exit before ready must report startup failure without blacklisting the plug-in: " +
                juce::JSON::toString(earlyExit, true));
-    auto scan = [&](String n) { return scanVst(bundle(n), settings); };
+    auto scan = [&](String n) { return scanVst(fixture::vst3Bundle(n), settings); };
     auto probe = scan("QianZouProbe");
     expect(probe["entries"].size() == 1, "isolated probe scan: " + probe["error"].toString());
     auto catalogue = pluginCatalogue(settings);

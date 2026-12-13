@@ -7,6 +7,11 @@
 #include <utility>
 
 namespace qianzou::fixture {
+inline File vst3Bundle(const String &name) {
+    return File::getSpecialLocation(File::currentExecutableFile)
+        .getSiblingFile(name + "_artefacts/" QIANZOU_FIXTURE_CONFIG "/VST3/" + name + ".vst3");
+}
+
 inline void require(bool ok, const String &message) {
     if (!ok) throw std::runtime_error(message.toStdString());
 }

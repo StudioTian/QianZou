@@ -250,8 +250,7 @@ struct Fixture {
     Fixture(File root, int count, int seconds) : settings(Settings::load(root.getChildFile("profile"))) {
         session.source = session.trackRoot = root.getChildFile("Session");
         require(session.source.createDirectory().wasOk(), "Cannot create session");
-        auto bundle = File::getSpecialLocation(File::currentExecutableFile)
-                          .getSiblingFile("QianZouProbe_artefacts/Release/VST3/QianZouProbe.vst3");
+        auto bundle = fixture::vst3Bundle("QianZouProbe");
         auto scan = scanVst(bundle, settings);
         require(scan["entries"].size() > 0, "QianZouProbe scan failed: " + scan["error"].toString());
         auto probe = scan["entries"][0].clone();
@@ -630,7 +629,7 @@ class MixerStress final : private juce::Timer {
     std::unique_ptr<OfflineAudioThread> earlyDevice;
 
     void observeAction(const String &name, double wall, double cpu) {
-        if (!timing.within(wall, cpu, 100., 500.)) {
+        if (timing.enforceLimits && !timing.within(wall, cpu, 100., 500.)) {
             limits.maximum(name + ".wall_ms", wall, timing.sharedRunner ? 500. : 100.);
             if (timing.sharedRunner && wall > 100.) limits.maximum(name + ".cpu_ms", cpu, 100.);
         }
@@ -972,16 +971,18 @@ int runSession(const File &root, int tracks, int seconds, StressTiming timing) {
         auto &limits = test.limits;
         auto key = path + ".";
         limits.positive(key + "first_audio_s", test.first);
-        limits.maximum(key + "first_audio_s", test.first, 5);
         limits.positive(key + "first_after_s", test.firstAfter);
         limits.positive(key + "full_after_s", test.full);
         limits.minimum(key + "rendered_s", test.renderSeconds, seconds);
         limits.maximum(key + "peak_cache_temp_bytes", resources.peakCache.load(), 2 * sourceBytes);
-        limits.maximum(key + "max_message_ms", test.stall, timing.sharedRunner ? 1000. : 250.);
-        if (timing.sharedRunner)
-            limits.maximum(key + "message_gap_ms_with_cpu_over_250ms", test.slowCpuGap, 250.);
-        limits.maximum(key + "underrun_blocks", test.underruns, 0);
-        limits.maximum(key + "early_underruns", test.earlyUnderruns, 0);
+        if (timing.enforceLimits) {
+            limits.maximum(key + "first_audio_s", test.first, 5);
+            limits.maximum(key + "max_message_ms", test.stall, timing.sharedRunner ? 1000. : 250.);
+            if (timing.sharedRunner)
+                limits.maximum(key + "message_gap_ms_with_cpu_over_250ms", test.slowCpuGap, 250.);
+            limits.maximum(key + "underrun_blocks", test.underruns, 0);
+            limits.maximum(key + "early_underruns", test.earlyUnderruns, 0);
+        }
         auto checkAudio = [&](const CallbackTiming &blocks, String prefix) {
             limits.minimum(prefix + "callbacks", blocks.count, 1);
             blocks.check(timing, [&](const char *metric, double actual, double limit) {
@@ -1063,7 +1064,8 @@ int runStress(int tracks, int seconds, StressTiming timing) {
     int result = 1;
     std::exception_ptr failure;
     try {
-        std::cout << "timing_mode=" << (timing.sharedRunner ? "shared-runner" : "local") << std::endl;
+        auto mode = timing.sharedRunner ? "shared-runner" : "local";
+        std::cout << "timing_mode=" << (timing.enforceLimits ? mode : "no-timing-limits") << std::endl;
         result = runSession(root, tracks, seconds, timing);
     } catch (...) {
         failure = std::current_exception();
@@ -1081,6 +1083,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; ++i) {
             auto option = std::string_view(argv[i]);
             if (option == "--ci") { timing.sharedRunner = true; continue; }
+            if (option == "--no-timing-limits") { timing.enforceLimits = false; continue; }
             if (++i >= argc) throw std::runtime_error("Expected --tracks N or --seconds S");
             int n = std::stoi(argv[i]);
             if (n <= 0) throw std::runtime_error("Expected a positive integer");

@@ -1,0 +1,2 @@
+# JUCE 8.0.15 bundles libFLAC, which offsets a null workspace pointer when escape coding is off and never dereferences it. Remove when JUCE updates libFLAC.
+pointer-overflow:stream_encoder.c
