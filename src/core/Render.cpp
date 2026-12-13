@@ -38,7 +38,24 @@ struct Item {
     XiaoGuoQiChuanJieResult fx;
     Ride ride; Audio dry;
     double finalTrim = 0;
+    var devices;
 };
+bool portableChain(const var &chain) {
+    if (!chain["enabled"] || !chain["plugins"].size() || hasBaoHeQi(chain)) return false;
+    double mix = chain.getProperty("mix", 100.);
+    for (int i = 0; i < chain["macros"].size(); ++i) {
+        auto macro = chain["macros"][i];
+        for (int j = 0; j < macro["maps"].size(); ++j) {
+            auto map = macro["maps"][j];
+            if (map["param"].toString() == "$mix")
+                mix = std::lerp(double(map.getProperty("min", 0.)), double(map.getProperty("max", 1.)),
+                                std::clamp(double(chain.getProperty("macro" + String(i + 1), macro["value"])), 0., 1.));
+        }
+    }
+    for (int i = 0; i < chain["bands"].size(); ++i)
+        if (double(chain.getProperty("bandDb" + String(i + 1), chain["bands"][i]["db"])) != 0.) return false;
+    return mix >= 100.;
+}
 String gainLink(const Track &t) {
     auto g = value(t.plan["gain"]);
     if (!enabled(t.plan["gain"]) || g["measure"].toString() == "Off")
@@ -73,7 +90,8 @@ std::vector<const Track *> copyPeers(const Review &review, const Track &copy) {
 std::vector<Item> processGroup(const Session &session, const Review &review,
                                const std::vector<const Track *> &group, const Settings &settings, double rate,
                                bool bake, const Cancel &cancel = {}, bool stopAfterDengHuaQi = false,
-                               bool envelope = false, bool stopAtTiaoPingQi = false,bool xiaoGuoQiChuanJieInputOnly=false) {
+                               bool envelope = false, bool stopAtTiaoPingQi = false,bool xiaoGuoQiChuanJieInputOnly=false,
+                               const String &listenTrack = {}, const std::function<void(const Audio &)> &samplesReady = {}) {
     // Recalculate a version in the same microphone group, substituting it for v1 exactly once.
     if(group.size()==1 && group.front()->parent.isNotEmpty()){
         auto *copy = group.front();
@@ -82,7 +100,7 @@ std::vector<Item> processGroup(const Session &session, const Review &review,
             auto substitute = *copy;
             substitute.sourceGroup = copy->plan["parentGroup"].toString();
             std::replace(peers.begin(), peers.end(), copy, static_cast<const Track *>(&substitute));
-            auto results=processGroup(session,review,peers,settings,rate,bake,cancel,stopAfterDengHuaQi,envelope,stopAtTiaoPingQi,xiaoGuoQiChuanJieInputOnly);
+            auto results=processGroup(session,review,peers,settings,rate,bake,cancel,stopAfterDengHuaQi,envelope,stopAtTiaoPingQi,xiaoGuoQiChuanJieInputOnly,listenTrack,samplesReady);
             for(auto& row:results)if(row.t==&substitute){row.t=copy;std::vector<Item> single;single.push_back(std::move(row));return single;}
         }
     }
@@ -178,7 +196,31 @@ std::vector<Item> processGroup(const Session &session, const Review &review,
         check(!cancel || !cancel(), "Cancelled");
         item.levels = processOutput(item.p.audio, rate, item.gain, value(item.t->plan["gain"])["ceiling"],
                                     item.t->plan["xiaoFengQi"], &item.clip, item.t, &item.fx, cancel,
-                                    xiaoGuoQiChuanJieInputOnly);
+                                    xiaoGuoQiChuanJieInputOnly || bool(item.t->plan["liveChain"]));
+        if (item.t->plan["liveChain"]) {
+            auto cfg = value(item.t->plan["xiaoGuoQiChuanJie"]).clone();
+            put(cfg, "referenceTrim", xiaoGuoQiChuanJieInputTrim(item.p.audio, cfg));
+            XiaoGuoQiChuanJieHost host(cfg, rate, (int)item.p.audio.size());
+            auto saved = host.state();
+            auto restore = host.health()["restore"].toString();
+            check(restore.isEmpty(), restore);
+            double inputGain = saved.getProperty("inputGain", 1.);
+            for (auto &lane : item.p.audio)
+                for (auto &x : lane) x *= inputGain;
+            item.levels = measure(item.p.audio, rate);
+            juce::Array<var> devices;
+            for (int i = 0; i < cfg["plugins"].size(); ++i) {
+                auto slot = saved["plugins"][i];
+                auto device = object();
+                auto name = slot["name"].toString();
+                put(device, "name", name);
+                put(device, "bypass", slot["effectiveBypass"]);
+                put(device, "preset", slot["vstPreset"]);
+                put(device, "path", "Presets/" + safeName(item.t->output) + "/" + String(i+1) + " " + safeName(name) + ".vstpreset");
+                devices.add(device);
+            }
+            item.devices = devices;
+        }
         double tail = xiaoGuoQiChuanJieTailSeconds(value(item.t->plan["xiaoGuoQiChuanJie"]));
         if (!xiaoGuoQiChuanJieInputOnly && enabled(item.t->plan["xiaoGuoQiChuanJie"]) && !item.p.clips.empty()) {
             std::vector<Clip> sounding;
@@ -214,7 +256,7 @@ std::vector<Item> processGroup(const Session &session, const Review &review,
     if (xiaoGuoQiChuanJieInputOnly) return items;
     std::map<String, double> commonTrim;
     for (auto &item : items) {
-        item.finalTrim = finalLevelTrim(item.levels, item.t, value(item.t->plan["gain"])["ceiling"]);
+        item.finalTrim = finalLevelTrim(item.levels, item.t->plan["liveChain"] ? nullptr : item.t, value(item.t->plan["gain"])["ceiling"]);
         auto key = finalGainLink(*item.t);
         if (key.isEmpty()) continue;
         auto [it, added] = commonTrim.emplace(key, item.finalTrim);
@@ -225,7 +267,10 @@ std::vector<Item> processGroup(const Session &session, const Review &review,
         check(!cancel || !cancel(), "Cancelled");
         auto trim = linkedTrim == commonTrim.end() ? item.finalTrim : linkedTrim->second;
         item.gain += trim;
-        item.levels = applyFinalLevel(item.p.audio, rate, trim, item.levels);
+        if (samplesReady && item.t->name == listenTrack)
+            item.levels = applyFinalLevel(item.p.audio, rate, trim, item.levels, samplesReady);
+        else
+            item.levels = applyFinalLevel(item.p.audio, rate, trim, item.levels);
     }
     for (auto &item : items)
         if (!item.dry.empty()) {
@@ -314,6 +359,11 @@ std::vector<RenderUnit> renderUnits(std::map<String, RenderGroup> &groups, const
                 temp = std::max(temp, 2 * audioBytes(*byName.at(guide)) + (audible && !dry ? bytes : 0));
             }
             auto corrections = [&](const var &plan) {
+                if (enabled(plan["zaoYinMen"]) && value(plan["zaoYinMen"])["sc"]) {
+                    auto key = plan["scGuide"]["name"].toString();
+                    share(key);
+                    if (byName.count(key)) temp = std::max(temp, bytes + 2 * audioBytes(*byName.at(key)));
+                }
                 auto align = value(plan["duiQi"]);
                 if (align["enabled"]) {
                     share(align["guide"]);
@@ -392,7 +442,7 @@ void writeWave(const File &file, const Audio &a, int rate, int bits, size_t leng
     fixed(bext, description, 256);
     fixed(bext, "QianZou", 32);
     fixed(bext, {}, 32 + 10 + 8);
-    bext.writeInt64(0);
+    bext.writeInt64((juce::int64)info["timeReference"]);
     bext.writeShort(2);
     bext.writeRepeatedByte(0, 64);
     for (auto db : {m.integrated, m.range, m.peak, m.momentary, m.shortMax})
@@ -512,7 +562,8 @@ String project(const juce::Array<var> &rows, double pan, double length, const va
         int colour = 0x1000000 | ((rgb >> 16) & 255) | (rgb & 0xff00) | ((rgb & 255) << 16);
         if (f != family) {
             family = f;
-            s += "  <TRACK\n    NAME " + rppName(f) + "\n    ISBUS 1 1\n    PEAKCOL " + String(colour) + "\n  >\n";
+            s += "  <TRACK\n    NAME " + rppName(f) + "\n    ISBUS 1 1\n    PEAKCOL " + String(colour) +
+                 (f == "Originals" ? "\n    MUTESOLO 1 0" : "") + "\n  >\n";
         }
         bool last = i + 1 == rows.size() || rows[i + 1]["family"].toString() != f;
         s += "  <TRACK " + trackId(r["original"].toString()) + "\n    TRACKID " +
@@ -546,9 +597,10 @@ String project(const juce::Array<var> &rows, double pan, double length, const va
         }
         auto points = readEnvelope(r["levelEnvelope"]);
         auto piece = [&](double start, double end, double fi, double fo) {
+            auto sourceType = r["path"].toString().endsWithIgnoreCase(".flac") ? "FLAC" : "WAVE";
             s += "    <ITEM\n      POSITION " + String(start, 9) + "\n      LENGTH " + String(end - start, 9) +
                  "\n      FADEIN 1 " + String(fi, 9) + " 0\n      FADEOUT 1 " + String(fo, 9) +
-                 " 0\n      SOFFS " + String(start, 9) + "\n      <SOURCE WAVE\n        FILE " +
+                 " 0\n      SOFFS " + String(start - song.tracks[i].mediaStart, 9) + "\n      <SOURCE " + sourceType + "\n        FILE " +
                  rppName(r["path"]) + "\n      >\n";
             if (!points.empty()) {
                 s += "      <VOLENV\n        ACT 1 -1\n        VIS 1 1 1\n        VOLTYPE 0\n";
@@ -662,7 +714,7 @@ void writeWaveHeader(juce::OutputStream &out, const juce::MemoryOutputStream &ch
     out.write("data", 4);
     out.writeInt(large ? -1 : (int)bytes);
 }
-RenderResult renderSession(const Session &s, const Review &review, const Settings &settings,
+RenderResult renderSession(const Session &s, const Review &input, const Settings &settings,
                            const RenderOptions &requested, std::function<void(double)> progress,
                            const Cancel &cancel) {
     auto colourFor=[&](const String& f){
@@ -670,6 +722,16 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
         return it==settings.familyColours.end()?familyColour(f):it->second;
     };
     auto o = requested;
+    std::optional<Review> liveReview;
+    if (o.liveChains && o.dawProject && !o.aaf && !o.liveSet) {
+        liveReview = input;
+        for (auto &t : liveReview->tracks)
+            if (portableChain(value(t.plan["xiaoGuoQiChuanJie"]))) {
+                t.plan = copyObject(t.plan);
+                put(t.plan, "liveChain", true);
+            }
+    }
+    const auto &review = liveReview ? *liveReview : input;
     if (o.aaf && !o.logic)
         o.bits = 24;
     bool editable = o.reaper || o.dawProject || o.liveSet || o.aaf;
@@ -705,20 +767,40 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
     std::map<String,String> oldAssets;
     if(auto* assets=previous["assets"].getArray())for(auto& a:*assets)oldAssets[a["path"].toString().toLowerCase()]=a["hash"].toString();
     std::set<String> claimed;
-    double duration = 0;
+    size_t sessionFrames = 0;
     int rate = o.rate;
     size_t count = 0;
     for (auto &t : review.tracks)
         if (t.enabled && !t.removed && t.joinedTo.isEmpty()) {
             groups[t.sourceGroup].tracks.push_back(&t);
-            duration = std::max(duration, (double)t.data["samples"] / (double)t.data["rate"] + xiaoGuoQiChuanJieTailSeconds(value(t.plan["xiaoGuoQiChuanJie"])));
             if (!rate)
                 rate = (int)t.data["rate"];
             ++count;
         }
     check(count && rate >= 4000, "No included audio tracks");
+    std::map<String, int64_t> sourceEnds;
+    for (const auto &t : review.tracks)
+        if ((t.enabled && !t.removed) || t.joinedTo.isNotEmpty())
+            sourceEnds[t.name] = std::llround(double(t.plan["timelineStart"]) * rate) +
+                                 std::llround(double(t.data["samples"]) * rate / double(t.data["rate"]));
+    for (const auto &t : review.tracks)
+        if (t.enabled && !t.removed && t.joinedTo.isEmpty()) {
+            auto end = sourceEnds.at(t.name);
+            auto right = sourceEnds.find(t.plan["joinTrack"].toString());
+            if (right != sourceEnds.end()) end = std::max(end, right->second);
+            auto tail = std::llround(rate * xiaoGuoQiChuanJieTailSeconds(value(t.plan["xiaoGuoQiChuanJie"])));
+            sessionFrames = std::max(sessionFrames, size_t(end + tail));
+        }
     const auto padding=leadFrames(review.music,rate,o.snapToGrid);
-    const auto length = (size_t)std::llround(duration * rate) + padding;
+    juce::int64 projectStamp = 0;
+    for (const auto &t : review.tracks)
+        if (t.plan.hasProperty("timelineStart") && t.data.hasProperty("timeReference")) {
+            auto origin = (long double)(juce::int64)t.data["timeReference"] / double(t.data["rate"]) -
+                          double(t.plan["timelineStart"]);
+            projectStamp = std::max<juce::int64>(0, std::llround(origin * rate) - (juce::int64)padding);
+            break;
+        }
+    const auto length = sessionFrames + padding;
     juce::TemporaryFile tmp(root.getChildFile("staging"));
     auto scratch = tmp.getFile();
     check(scratch.createDirectory().wasOk(), "Cannot create staging folder");
@@ -745,6 +827,7 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
         String formatKey =
             "QianZou-M6-2|" + String((int)(envelope))+"|" + String(rate) + "|" + String(o.bits) + "|" + String((juce::int64)length) + "|" + String((juce::int64)padding);
         std::map<String, String> own, linked;
+        if (projectStamp) formatKey += "|bwf" + String(projectStamp);
         String strips;
         for (auto *t : tracks) {
             auto key = t->name + "|" + t->data["pcmHash"].toString() + "|" + juce::JSON::toString(t->plan, true);
@@ -851,7 +934,9 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
                     : enabled(t.plan["xiaoFengQi"]) ? "Printed before Clipper"
                                                  : "Printed");
                 put(row, "leadIn", padding / (double)rate);
+                if (projectStamp) put(row, "timeReference", projectStamp);
                 put(row, "hash", stem->second.hash);
+                if (item.devices.isArray()) put(row, "devices", item.devices);
                 put(row, "original", t.name);
                 put(row,"sourceFile",t.sourceName());put(row,"copyTag",t.copyTag);put(row,"parent",t.parent);
                 put(row,"xiaoGuoQiChuanJieNotice",item.fx.notice);put(row,"xiaoGuoQiChuanJieLatencySamples",item.fx.latency);
@@ -963,10 +1048,47 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
         put(row, "auxiliary", true);
         put(row, "mute", mute);
         put(row, "leadIn", padding / (double)rate);
+        if (projectStamp) put(row, "timeReference", projectStamp);
         put(row, "session", title);
         return row;
     };
     String referencePath;
+    for (auto &row : rows)
+        if (auto *devices = row["devices"].getArray())
+            for (auto &device : *devices)
+                addAsset(device["path"], [&](File temp) {
+                    juce::MemoryBlock bytes;
+                    check(bytes.fromBase64Encoding(device["preset"].toString()) && bytes.getSize() >= 48 &&
+                          std::memcmp(bytes.getData(), "VST3", 4) == 0, "Cannot export VST3 preset");
+                    check(temp.replaceWithData(bytes.getData(), bytes.getSize()), "Cannot write VST3 preset");
+                });
+    if (o.originals) {
+        for (const auto &t : review.tracks) {
+            if (t.parent.isNotEmpty() || t.removed || (!t.enabled && t.joinedTo.isEmpty())) continue;
+            auto source = s.trackRoot.getChildFile(t.name);
+            auto sameRate = double(t.data["rate"]) == rate;
+            auto rel = "Originals/" + t.name.replaceCharacter('\\', '/');
+            if (!sameRate && !rel.endsWithIgnoreCase(".wav")) rel += ".wav";
+            auto row = assetRow(source.getFileName(), "Originals", rel, false);
+            put(row, "original", "Originals/" + t.name);
+            if (t.data.hasProperty("timeReference"))
+                put(row, "timeReference", (juce::int64)std::llround((long double)(juce::int64)t.data["timeReference"] *
+                                                                   rate / double(t.data["rate"])));
+            put(row, "channels", t.data["channels"]);
+            put(row, "mediaStart", (padding + std::llround(double(t.plan["timelineStart"]) * rate)) / double(rate));
+            put(row, "mediaDuration", std::llround(double(t.data["samples"]) * rate / double(t.data["rate"])) / double(rate));
+            addAsset(rel, [&](File temp) {
+                if (sameRate) check(source.copyFileTo(temp), "Cannot copy original " + t.name);
+                else {
+                    double sr;
+                    auto inputAudio = readAudio(source, sr);
+                    auto audio = resample(inputAudio, sr, rate, cancel);
+                    writeWave(temp, audio, rate, 32, audio.front().size(), row, measure(audio, rate), cancel);
+                }
+            });
+            projectRows.add(row);
+        }
+    }
     for (auto &row : rows)
         if (s.trackRoot.getChildFile(row["original"].toString()) == reference)
             referencePath = row["path"].toString();
@@ -1090,7 +1212,7 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
     auto dawSong = song;
     for (size_t j = 0; j < song.tracks.size(); ++j) {
         auto &t = song.tracks[j];
-        bool mono = o.aaf && !o.logic && !t.midi && t.channels > 1;
+        bool mono = o.aaf && !o.logic && !t.midi && t.channels > 1 && t.family != "Originals";
         bool printed = o.dawProject && !o.cubase && !t.envelope.empty();
         if (!mono && !printed)
             continue;
@@ -1144,11 +1266,14 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
         auto rel = record["path"].toString();
         if (claimed.count(rel.toLowerCase()))
             continue;
-        check(rel.startsWith("Drum MIDI/") || rel.startsWith("Reference/") || rel.startsWith("Audio/"),
+        check(rel.startsWith("Drum MIDI/") || rel.startsWith("Reference/") || rel.startsWith("Audio/") ||
+              rel.startsWith("Originals/") || rel.startsWith("Presets/"),
               "Invalid generated media manifest");
         auto f = inside(root, rel);
-        if (f.existsAsFile() && juce::SHA256(f).toHexString() == record["hash"].toString())
-            retire.emplace_back(f, inside(root, "Audio/Old/" + f.getFileName()).getNonexistentSibling());
+        if (f.existsAsFile() && juce::SHA256(f).toHexString() == record["hash"].toString()) {
+            auto archived = rel.startsWith("Presets/") || rel.startsWith("Originals/") ? rel : f.getFileName();
+            retire.emplace_back(f, inside(root, "Audio/Old/" + archived).getNonexistentSibling());
+        }
     }
     put(meta, "deskTrackIds", true);
     put(meta, "panLaw", o.panLaw);
@@ -1228,7 +1353,8 @@ RenderResult renderSession(const Session &s, const Review &review, const Setting
         auto record = object();
         const auto &row = projectRows.getReference(i);
         for (auto key : {"original", "output", "family", "colour", "path", "channels", "midi", "events", "note",
-                         "reference", "auxiliary", "mute", "stripped", "clips", "levelEnvelope","hash","parent","copyTag"})
+                         "reference", "auxiliary", "mute", "stripped", "clips", "levelEnvelope","hash","parent","copyTag",
+                         "devices", "mediaStart", "mediaDuration"})
             if (row.hasProperty(key))
                 put(record, key, row[key]);
         put(record, "dawPath", dawSong.tracks[i].path);
@@ -1531,12 +1657,12 @@ std::vector<StemAudio> renderMixGroup(const Session &s, const Review &r, const T
         result.push_back({item.t->name, std::move(item.p.audio), std::move(item.p.clips),item.fx.notice,item.fx.monoLoss});
     return result;
 }
-static void cropAudition(Audition &out, double seconds, double start) {
+static void cropAudition(Audition &out, double seconds, double start, bool wholeTrack = false) {
     size_t n = std::min(out.before[0].size(), out.after[0].size()),
            span = std::min(n, (size_t)std::round(seconds * out.rate));
     size_t best = 0;
     double sum = 0, max = -1;
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; start < 0 && i < n; ++i) {
         for (auto &s : out.before) {
             sum += s[i] * s[i];
             if (i >= span)
@@ -1549,10 +1675,6 @@ static void cropAudition(Audition &out, double seconds, double start) {
     }
     if (start >= 0)
         best = (size_t)std::clamp(std::round(start * out.rate), 0., (double)(n - span));
-    out.start = best / out.rate;
-    for (auto *audio : {&out.before, &out.after})
-        for (auto &s : *audio)
-            s = std::vector<double>(s.begin() + best, s.begin() + best + span);
     // Average the energy of overlapping short-term BS.1770 windows on the audition itself.
     auto loud = [&](const Audio &a) {
         size_t width = std::min(span, (size_t)(3 * out.rate)), hop = (size_t)out.rate;
@@ -1561,7 +1683,7 @@ static void cropAudition(Audition &out, double seconds, double start) {
         for (size_t i = 0; width && i + width <= span; i += hop) {
             Audio w;
             for (auto &c : a)
-                w.emplace_back(c.begin() + i, c.begin() + i + width);
+                w.emplace_back(c.begin() + best + i, c.begin() + best + i + width);
             auto m = measure(w, out.rate);
             double db = width >= 3 * out.rate ? m.shortMax : m.integrated;
             if (db > silenceDb) {
@@ -1574,9 +1696,16 @@ static void cropAudition(Audition &out, double seconds, double start) {
     auto a = loud(out.before), b = loud(out.after);
     if (a > silenceDb && b > silenceDb)
         out.yinLiangPiPeiGain = std::pow(10., std::clamp(a - b, -36., 36.) / 20);
+    if (!wholeTrack) {
+        out.start = best / out.rate;
+        for (auto *audio : {&out.before, &out.after})
+            for (auto &s : *audio)
+                s = std::vector<double>(s.begin() + best, s.begin() + best + span);
+    }
 }
 Audition preview(const Session &session, const Review &review, const Track &selected, const Settings &settings,
-                 double seconds, int outputRate) {
+                 double seconds, int outputRate, double from, bool wholeTrack, const Cancel &cancel,
+                 const AuditionStream *stream) {
     const Track *target = &selected;
     if (selected.joinedTo.isNotEmpty())
         for (auto &t : review.tracks)
@@ -1593,21 +1722,44 @@ Audition preview(const Session &session, const Review &review, const Track &sele
     if (!out.rate)
         out.rate = target->data["rate"];
     check(out.rate >= 4000 && out.rate <= 768000 && seconds > 0, "Invalid audition rate or duration");
-    auto items = processGroup(session, review, groupOf(review, *target), settings, out.rate, true);
+    auto placement = std::llround(double(selected.plan["timelineStart"]) * out.rate);
+    auto original = session.trackRoot.getChildFile(selected.sourceName());
+    std::function<void(const Audio &)> ready;
+    if (stream) ready = [&](const Audio &audio) {
+        auto length = int64_t(audio.front().size()) - placement;
+        if (length <= 0 || (cancel && cancel())) return;
+        auto first = std::clamp<int64_t>(std::llround(stream->position() * out.rate), 0, length - 1);
+        auto n = std::min<int64_t>(length - first, std::max(1LL, std::llround(seconds * out.rate)));
+        Audition region;
+        region.rate = out.rate;
+        region.start = first / out.rate;
+        region.before = readAudioWindow(original, int(out.rate), first, size_t(n));
+        for (const auto &lane : audio)
+            region.after.emplace_back(lane.begin() + placement + first, lane.begin() + placement + first + n);
+        cropAudition(region, seconds, 0., true);
+        out.yinLiangPiPeiGain = region.yinLiangPiPeiGain;
+        region.before.clear();
+        stream->publish(std::move(region));
+    };
+    auto items = processGroup(session, review, groupOf(review, *target), settings, out.rate, true, cancel,
+                              false, false, false, false, target->name, ready);
     for (auto &item : items)
         if (item.t->name == target->name) {
             out.notice=item.fx.notice;
             out.after = std::move(item.p.audio);
             break;
         }
-    double originalRate = 0;
-    out.before = readAudio(session.trackRoot.getChildFile(selected.sourceName()), originalRate);
-    out.before = resample(out.before, originalRate, out.rate);
     check(!out.after.empty(), "Preview unavailable");
+    if (placement > 0)
+        for (auto &lane : out.after) lane.erase(lane.begin(), lane.begin() + std::min(lane.size(), size_t(placement)));
+    if (stream) return out;
+    double originalRate = 0;
+    out.before = readAudio(original, originalRate);
+    if (originalRate != out.rate) out.before = resample(out.before, originalRate, out.rate, cancel);
     if (xiaoGuoQiChuanJieTailSeconds(value(target->plan["xiaoGuoQiChuanJie"])) > 0)
         for (auto &lane : out.before)
             lane.resize(std::max(lane.size(), out.after.front().size()));
-    cropAudition(out, seconds, -1);
+    cropAudition(out, seconds, from, wholeTrack);
     return out;
 }
 Audio xiaoGuoQiChuanJieListeningSection(const Session& s,const Review& review,const Track& selected,const Settings& prefs,int rate,double seconds,double from){

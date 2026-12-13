@@ -248,8 +248,10 @@ void Workbench::prepareListen(const Track &t, const Review &r, bool processed, b
         selectTrack(t.name);
     }
     wantAfter = processed;
+    auditionDue = 0;
     wantYinLiangPiPei = matched;
     loopPreview = loop;
+    inspector.setLoop(loop);
     listenOnReady = start;
     pendingAudition = {};
     String signature = t.name + "|" + String(revision);
@@ -265,8 +267,7 @@ void Workbench::prepareListen(const Track &t, const Review &r, bool processed, b
         return;
     }
     if (audition.valid()) {
-        if (queuedPreviewKey == signature) {
-            activeAudition = auditionRevision;
+        if (queuedPreviewKey == signature && activeAudition == auditionRevision) {
             return;
         }
         ++auditionRevision;
@@ -274,12 +275,26 @@ void Workbench::prepareListen(const Track &t, const Review &r, bool processed, b
         return;
     }
     auditionTrack = t.name;
+    previewSectionReady = false;
     queuedPreviewKey = signature;
     activeAudition = ++auditionRevision;
-    message = "Preparing AFTER…"_js;
+    if (wantAfter || start) message = "Preparing AFTER…"_js;
     int rate = opened.state["sessionOptions"]["render"]["rate"].toString().getIntValue();
-    audition = std::async(std::launch::async, [s = opened.session, r, t, prefs = settings, rate] {
-        return preview(s, r, t, prefs, 12, rate);
+    audition = std::async(std::launch::async, [this, self = SafePointer<Workbench>(this), s = opened.session,
+                                               r, t, prefs = settings, rate, generation = activeAudition] {
+        auto cancel = [this, generation] { return stopping || generation != auditionRevision; };
+        AuditionStream stream{[this] { return player.listeningPosition(); }, [self, generation](Audition section) {
+            auto clip = std::make_shared<Audition>(std::move(section));
+            juce::MessageManager::callAsync([self, generation, clip = std::move(clip)] {
+                if (self && self->auditionRevision == generation && self->audition.valid()) {
+                    self->previewKey.clear();
+                    self->previewSectionReady = true;
+                    self->player.install(clip, self->wantAfter, self->wantYinLiangPiPei, self->loopPreview);
+                    self->refresh();
+                }
+            });
+        }};
+        return preview(s, r, t, prefs, 3., rate, 0., true, cancel, &stream);
     });
     refresh();
 }
@@ -327,6 +342,11 @@ void Workbench::startRender(const RenderOptions &opts) {
     refresh();
 }
 void Workbench::pollProcessing() {
+    if (auditionDue > 0 && !replanPending && !planning.valid() && !busy() &&
+        juce::Time::getMillisecondCounterHiRes() >= auditionDue) {
+        auditionDue = 0;
+        if (auto *t = track(selectedName)) prepareListen(*t, opened.result, wantAfter, wantYinLiangPiPei, loopPreview, false);
+    }
     if (saves.error.exchange(false)) message = "Could not save session decisions";
     if (ready(planning)) {
         try {
@@ -336,9 +356,8 @@ void Workbench::pollProcessing() {
                 opened.result = std::move(result);
                 message = "Changes applied";
                 rebuild(selectedName);
-                if (wantAfter)
-                    if (auto *t = track(selectedName))
-                        prepareListen(*t, opened.result, true, wantYinLiangPiPei, false, false);
+                if (auto *t = track(selectedName))
+                    prepareListen(*t, opened.result, wantAfter, wantYinLiangPiPei, loopPreview, false);
             }
         } catch (const std::exception &e) {
             message = e.what();
@@ -366,7 +385,7 @@ void Workbench::pollProcessing() {
                 if (listenOnReady && !player.playing()) {
                     auto result = player.toggle();
                     message = result.failed() ? result.getErrorMessage() : String("Audition ready");
-                } else
+                } else if (wantAfter)
                     message = "Audition ready";
                 if(xiaoGuoQiChuanJieNotice.isNotEmpty())message=xiaoGuoQiChuanJieNotice;
             }

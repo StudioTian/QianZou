@@ -279,7 +279,7 @@ void markerSlot(CompoundEntry &e, int id, const Project &p) {
 void writeAaf(const File &path, const Project &p) {
     std::vector<AudioSlot> slots;
     for (auto &t : p.tracks)
-        if ((!t.mute || t.copy) && !t.midi)
+        if ((!t.mute || t.copy) && !t.midi && t.family != "Originals")
             for (int ch = 0; ch < t.channels; ++ch) {
                 bool split = t.monoPaths.size() == t.channels;
                 auto name = t.name + (t.channels == 1 ? String{}

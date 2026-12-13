@@ -460,7 +460,7 @@ static String trackSignature(const Review &r) {
         if (t.parent.isNotEmpty()) continue;
         signature += "|" + t.name + "|" + t.data["pcmHash"].toString() + "|" + t.data["rate"].toString() + "|" +
                      t.data["samples"].toString() + "|" + t.classification.label() + "|" + t.sourceGroup + "|" +
-                     t.partner + String(int(t.enabled)) + String(int(t.removed));
+                     t.partner + String(int(t.enabled)) + String(int(t.removed)) + t.data["timeReference"].toString();
     }
     return juce::SHA256(signature.toRawUTF8(), signature.getNumBytesAsUTF8()).toHexString();
 }
@@ -508,6 +508,12 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
         const Track *close = nullptr;
         std::vector<const Track *> distant;
         int trackIndex = 0;
+        auto placedSignal = [&](const Track &t) {
+            auto signal = mono(s.trackRoot.getChildFile(t.sourceName()), cancel);
+            auto offset = std::llround(double(t.plan["timelineStart"]) * sr);
+            if (offset > 0) signal.insert(signal.begin(), size_t(offset), 0.);
+            return signal;
+        };
         for (auto &t : r.tracks) {
             if (cancel && cancel())
                 return false;
@@ -515,7 +521,7 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
             int idx = trackIndex++;
             if (t.removed)
                 continue;
-            auto signal = mono(s.trackRoot.getChildFile(t.sourceName()), cancel);
+            auto signal = placedSignal(t);
             auto e = envelope(signal);
             if (kind.family == "Vocals")
                 put(voices, t.name, vocalEvents(e, hop));
@@ -586,7 +592,7 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
         auto measure = [&](const Track &ref, const Track &mic, const Signal &x, bool rotate, Signal *groupSum) {
             if (cancel && cancel())
                 return;
-            auto signal = mono(s.trackRoot.getChildFile(mic.name), cancel);
+            auto signal = placedSignal(mic);
             auto m = measureDuiQi(x, signal, sr, rotate);
             put(m, "reference", ref.name);
             put(duiQiSettings, mic.name, m);
@@ -607,7 +613,7 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
                     ref = t;
                     break;
                 }
-            auto x = mono(s.trackRoot.getChildFile(ref->name), cancel);
+            auto x = placedSignal(*ref);
             for (auto *t : g)
                 if (t != ref)
                     measure(*ref, *t, x,
@@ -616,7 +622,7 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
                             g.size() > 2 ? &x : nullptr);
         }
         if (close && !distant.empty()) {
-            auto x = mono(s.trackRoot.getChildFile(close->name), cancel);
+            auto x = placedSignal(*close);
             for (auto *t : distant)
                 measure(*close, *t, x, false, nullptr);
         }

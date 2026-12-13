@@ -31,6 +31,7 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
             String longestReading;
             if (c.id == hpf || c.id == lpf) longestReading = "22000 Hz";
             if (c.id == gain || c.id == zaoYinMen || c.id == xiaoFengQi) longestReading = "-99.9 dB";
+            if (c.id == zaoYinMen) longestReading = "-90.0 dB · SC"_js;
             if (longestReading.isNotEmpty())
                 minimum = std::max(minimum, 15 + juce::GlyphArrangement::getStringWidthInt(
                     font(11,true,true), longestReading));

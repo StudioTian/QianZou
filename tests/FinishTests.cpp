@@ -9,10 +9,13 @@ namespace {
 constexpr int sr = 16000;
 constexpr double tau = 2 * std::numbers::pi;
 using Signal = std::vector<double>;
-void wave(const File &f, const Signal &x) {
+void wave(const File &f, const Signal &x, int rate = sr, std::optional<juce::int64> stamp = {}) {
     std::unique_ptr<juce::OutputStream> out = f.createOutputStream();
+    auto format = juce::AudioFormatWriterOptions().withSampleRate(rate).withNumChannels(1).withBitsPerSample(24);
+    if (stamp) format = format.withMetadataValues({{juce::WavAudioFormat::bwavTimeReference, String(*stamp)},
+                                                   {juce::WavAudioFormat::bwavDescription, "Timing fixture"}});
     auto writer = juce::WavAudioFormat().createWriterFor(
-        out, juce::AudioFormatWriterOptions().withSampleRate(sr).withNumChannels(1).withBitsPerSample(24));
+        out, format);
     std::vector<float> pcm;
     pcm.reserve(x.size());
     for (auto s : x)
@@ -171,6 +174,74 @@ int finishTests(const File &root) {
     auto r = review(session, data, {}, state);
     auto vocal = std::find_if(r.tracks.begin(), r.tracks.end(), [](auto &t) { return t.name == "Ldvox.wav"; });
     check(vocal != r.tracks.end() && enabled(vocal->plan["tiaoPingQi"]), "track-specific leveler");
+    {
+        auto stampedDir = root.getChildFile("BWF takes");
+        stampedDir.createDirectory();
+        Session aligned = session;
+        aligned.source = aligned.trackRoot = stampedDir;
+        constexpr juce::int64 origin = 321987;
+        constexpr int oddRate = 16001;
+        aligned.tracks.add("Room.wav");
+        wave(stampedDir.getChildFile("Room.wav"), Signal(voice.begin(),voice.begin()+sr), 48000, origin * 48000);
+        wave(stampedDir.getChildFile("Ldvox.wav"), voice, sr, origin * sr + sr/5);
+        wave(stampedDir.getChildFile("Kick In.wav"), beat, oddRate, origin * oddRate + 8001);
+        auto measured = data;
+        measured.try_emplace("Room.wav");
+        for (auto &[name, d] : measured) d = analyse(stampedDir.getChildFile(name), settings.cache);
+        auto placedState = state.clone();
+        auto vocalEntry = placedState["Ldvox.wav"];
+        auto strip = quChuJingYinSettings("Vocals");
+        put(strip, "enabled", true);
+        put(vocalEntry, "quChuJingYin", strip);
+        auto placed = review(aligned, measured, {}, placedState);
+        RenderOptions o;
+        o.rate = 48000;
+        o.snapToGrid = o.spikes = o.originals = true;
+        o.destination = root.getChildFile("BWF export");
+        auto stamped = renderSession(aligned, placed, settings, o).folder;
+        auto report = juce::JSON::parse(stamped.getChildFile("Report/report.json"));
+        auto row = rowFor(report, "Kick In.wav");
+        auto framesIn = std::llround(beat.size() * 48000. / oddRate);
+        auto shift = std::llround(8001. * 48000. / oddRate);
+        auto gridLead = std::llround(48000. * double(report["gridLeadInSeconds"]));
+        auto attacks = drumHits(resample({beat}, oddRate, 48000), 48000, "Kick");
+        check(attacks.size() == 3, "independent rate conversion retains three attacks");
+        auto expected = shift + gridLead + attacks.front().frame;
+        auto midi = notes(stamped.getChildFile("Drum MIDI/Kick MIDI.mid"));
+        auto spikes = read(stamped.getChildFile("Audio/Kick spikes.wav"));
+        auto renderedData = analyse(stamped.getChildFile(row["path"].toString()), settings.cache);
+        check((juce::int64)renderedData["timeReference"] == origin * 48000 - gridLead,
+              "rendered BWF carries the absolute start of its padded timeline");
+        auto voiceRow = rowFor(report, "Ldvox.wav");
+        auto points = readEnvelope(voiceRow["levelEnvelope"]);
+        auto vocalStart = gridLead / 48000. + .2;
+        check(voiceRow["clips"].size() && !points.empty() &&
+                  std::abs(double(voiceRow["clips"][0][0]) - (vocalStart + .075)) < .02 &&
+                  std::abs(points.front().at - (vocalStart + .1)) < .025,
+              "strip clips and Leveler phrases follow the stamped vocal and grid lead");
+        check((juce::int64)measured["Kick In.wav"]["timeReference"] == origin * oddRate + 8001 &&
+                  (juce::int64)report["lengthSamples"] == shift + framesIn + gridLead &&
+                  read(stamped.getChildFile(row["path"].toString())).size() == spikes.size(),
+              "64-bit BWF time references use each file's rate and the last placed frame");
+        auto firstSpike = std::find_if(spikes.begin(), spikes.end(), [](double x) { return x > .1; }) - spikes.begin();
+        check(!midi.empty() && std::abs(std::get<1>(midi.front()) * 48000 - firstSpike) < 2 &&
+                  std::abs(firstSpike - expected) <= 2,
+              "grid lead, BWF drum MIDI and spike WAV share the attack (expected " + String(expected) +
+              ", spike " + String((juce::int64)firstSpike) + ", MIDI " +
+              (midi.empty() ? String("empty") : String(std::get<1>(midi.front()) * 48000, 2)) + ")");
+        auto ref = stampedDir.getChildFile("Ref.wav");
+        wave(ref, voice, sr, origin * sr + sr / 4);
+        check(std::abs(referenceTiming(aligned, placed, settings, ref).offset + .25) < 1.e-9,
+              "external reference uses its own absolute BWF time");
+        o.aaf = o.liveSet = true;
+        auto again = renderSession(aligned, placed, settings, o).folder;
+        auto saved = again.getChildFile("Originals/Room.wav");
+        check(saved.existsAsFile() && juce::SHA256(saved) == juce::SHA256(stampedDir.getChildFile("Room.wav")),
+              "unchanged-rate original preserves every byte");
+        auto rpp = again.getChildFile("BWF takes.rpp").loadFileAsString();
+        check(rpp.contains("NAME \"Originals\"\n    ISBUS 1 1") && rpp.contains("MUTESOLO 1 0") &&
+                  rpp.contains("Originals/Kick In.wav"), "Reaper originals folder and converted media");
+    }
     check(std::any_of(vocal->warnings.begin(), vocal->warnings.end(),
                       [](auto &w) { return w.name == "Dynamics" && w.checked && w.severity == Warning::grey; }),
           "Dynamics turns grey after correction");

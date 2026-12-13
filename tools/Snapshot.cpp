@@ -346,8 +346,30 @@ class SnapshotCapture final : private juce::Timer {
             capture(w, output.getChildFile("18_main_tempo_key.png"));
             w.rebuild("SN Top.wav");
             mainZaoYinMenDials = capture(w, output.getChildFile("08_main_process_m2.png"));
-            require(mainZaoYinMenDials.size() == 4 && *std::min_element(mainZaoYinMenDials.begin(), mainZaoYinMenDials.end()) >= 80,
-                    "Main Gate card requires four full-size dials");
+            require(mainZaoYinMenDials.size() == 5 && *std::min_element(mainZaoYinMenDials.begin(), mainZaoYinMenDials.end()) >= 80,
+                    "Snare Gate requires five full-size dials, including SC Range");
+            {
+                auto area = w.inspector.waveArea();
+                auto start = area.getRelativePoint(.25f, .5f).toFloat();
+                auto end = area.getRelativePoint(.60f, .5f).toFloat();
+                auto now = juce::Time::getCurrentTime();
+                auto event = [&](juce::Point<float> at, bool dragged) {
+                    return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), at,
+                                            juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0, &w.inspector,
+                                            &w.inspector, now, start, now, 1, dragged);
+                };
+                w.inspector.mouseDown(event(start, false));
+                w.inspector.mouseDrag(event(end, true));
+                w.inspector.mouseUp(event(end, true));
+                auto anchor = w.player.position();
+                require(std::abs(anchor / w.player.duration() - .25) < .01, "Waveform drag selects its start");
+                w.rebuild("Kick In.wav");
+                w.rebuild("SN Top.wav");
+                require(w.player.position() == anchor, "Track remembers its audition stretch");
+                capture(w, output.getChildFile("38_main_audition_stretch.png"));
+                w.inspector.mouseDoubleClick(event(start, false));
+                require(w.player.position() == 0., "Double click selects the entire waveform");
+            }
             w.rebuild("Kick In.wav");
             w.inspector.setInfo(true);
             w.setTheme("Cream");
@@ -387,6 +409,8 @@ class SnapshotCapture final : private juce::Timer {
                         options = object();
                     auto cfg = object();
                     put(cfg, "destination", ctx.settings.home.getChildFile("render-fixture").getFullPathName());
+                    put(cfg, "originals", true);
+                    put(cfg, "liveChains", true);
                     if(String(filename)=="25_render_options_m7.png"){put(cfg,"liveSet",true);put(cfg,"aaf",true);}
                     put(cfg, "click", true);
                     put(cfg, "snapToGrid", true);
@@ -429,6 +453,23 @@ class SnapshotCapture final : private juce::Timer {
             }
             if (editor->preparing())
                 return;
+            if (page == Page::render) {
+                bool requested = String(filename).startsWith("24_") || String(filename).startsWith("25_");
+                bool compatible = !String(filename).startsWith("25_");
+                int found = 0;
+                for (auto *component : editor->getChildren())
+                    if (auto *button = dynamic_cast<juce::ToggleButton *>(component)) {
+                        if (button->getButtonText() == "Copy originals to muted folder") {
+                            require(button->getToggleState() == requested, "Originals preference");
+                            ++found;
+                        } else if (button->getButtonText() == "Live FX chains in DAWproject") {
+                            require(button->isEnabled() == compatible && button->getToggleState() == (requested && compatible),
+                                    "Live chains preference and incompatible project formats");
+                            ++found;
+                        }
+                    }
+                require(found == 2, "Render delivery options present");
+            }
             if (page == Page::cuHun) {
                 auto &panel = dynamic_cast<HunYinQiPanel &>(*editor);
                 if (panel.filling())

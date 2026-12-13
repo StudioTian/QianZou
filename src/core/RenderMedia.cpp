@@ -1,4 +1,5 @@
 #include "RenderMedia.h"
+#include "Locale.h"
 #include <numbers>
 #include <numeric>
 namespace qianzou {
@@ -215,6 +216,7 @@ void writeDrumMidi(const File &file, const std::vector<DrumHit> &hits, int note,
         throw std::runtime_error("Incomplete MIDI output");
 }
 String RefTiming::description() const {
+    if (timestamped) return displayMessage("BWF time reference {0} s", {String(-offset, 6)});
     return agreed ? "Reference aligned " + String(-offset * 1000, 1) + " ms (" + String(agreed) + "/" +
                         String(tested) + " sections agree)"
                   : "No consistent reference match; original timing.";
@@ -277,14 +279,31 @@ RefTiming referenceTiming(const Session &s, const Review &r, const Settings &pre
         return {};
     String key =
         "REF-1|" + fileId(file) + String(file.getSize()) + String(file.getLastModificationTime().toMilliseconds());
-    std::vector<File> tracks;
+    std::vector<std::pair<File, double>> tracks;
+    std::optional<long double> origin;
     for (auto &t : r.tracks) {
         auto f = s.trackRoot.getChildFile(t.sourceName());
+        if (t.plan.hasProperty("timelineStart") && t.data.hasProperty("timeReference")) {
+            if (f == file) return {-double(t.plan["timelineStart"]), 0, 0, true};
+            origin = (long double)(juce::int64)t.data["timeReference"] / double(t.data["rate"]) -
+                     double(t.plan["timelineStart"]);
+        }
         if (t.parent.isEmpty() && t.enabled && !t.removed && f != file && !s.references.contains(t.name) &&
             types()[t.classification.type].name != "Mix") {
-            tracks.push_back(f);
+            double start = t.plan["timelineStart"];
+            tracks.emplace_back(f, start);
+            if (start) key += "|" + String(start, 12);
             key += "|" + fileId(f) + "|" + String(f.getSize()) + "|" +
                    String(f.getLastModificationTime().toMilliseconds());
+        }
+    }
+    if (origin) {
+        juce::AudioFormatManager formats;
+        formats.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+        if (reader) {
+            auto stamp = reader->metadataValues.getValue(juce::WavAudioFormat::bwavTimeReference, {});
+            if (stamp.isNotEmpty()) return {double(*origin - (long double)stamp.getLargeIntValue() / reader->sampleRate), 0, 0, true};
         }
     }
     auto cache = prefs.cache.getChildFile("reference")
@@ -293,12 +312,13 @@ RefTiming referenceTiming(const Session &s, const Review &r, const Settings &pre
     if (old.hasProperty("offset"))
         return {(double)old["offset"], (int)old["agreed"], (int)old["tested"]};
     Signal sum;
-    for (auto &f : tracks) {
+    for (auto &[f, start] : tracks) {
         auto a = downmix(f, 4000, cancel);
-        if (a.size() > sum.size())
-            sum.resize(a.size());
+        size_t offset = size_t(std::llround(start * 4000));
+        if (offset + a.size() > sum.size())
+            sum.resize(offset + a.size());
         for (size_t i = 0; i < a.size(); ++i)
-            sum[i] += a[i];
+            sum[offset + i] += a[i];
     }
     auto m = compareReference(sum, downmix(file, 4000, cancel), 4000);
     auto result = object();

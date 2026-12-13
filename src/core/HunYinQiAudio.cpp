@@ -470,11 +470,12 @@ struct AudioRoute {
     String id;
     std::shared_ptr<SourceFile> original, right;
     std::shared_ptr<const Spool> after;
+    int64_t offset = 0, rightOffset = 0;
 };
 Audio beforeWindow(const AudioRoute &route, int64_t start, size_t length, int rate) {
-    auto audio = route.original->read(start, length, rate);
+    auto audio = route.original->read(start - route.offset, length, rate);
     if (audio.size() == 1 && route.right)
-        audio.push_back(std::move(route.right->read(start, length, rate, 1).front()));
+        audio.push_back(std::move(route.right->read(start - route.rightOffset, length, rate, 1).front()));
     return audio;
 }
 class MixerJobs {
@@ -573,6 +574,9 @@ struct SectionSources {
     }
 };
 } // namespace
+Audio readAudioWindow(const File &file, int rate, int64_t start, size_t frames) {
+    return sourceWindow(*openAudio(file), start, frames, rate);
+}
 Review cuHunTracks(const var &manifest, const Review &source) {
     Review r;
     r.music = object();
@@ -584,7 +588,8 @@ Review cuHunTracks(const var &manifest, const Review &source) {
         if ((bool)row["reference"])
             continue;
         Track t;
-        t.name = row["original"].toString(); t.parent=row["parent"].toString(); t.copyTag=row["copyTag"].toString();t.plan=row["operations"];
+        t.name = row["original"].toString(); t.parent=row["parent"].toString(); t.copyTag=row["copyTag"].toString();t.plan=copyObject(row["operations"]);
+        t.plan.getDynamicObject()->removeProperty("timelineStart"); // Rendered stems already include placement.
         auto original = classes.find(t.name);
         t.classification = original == classes.end() ? classify(t.name) : original->second;
         if (auto id = findType(row["typeName"].toString()); id >= 0) {
@@ -955,7 +960,9 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
         auto file = s.trackRoot.getChildFile(t.sourceName());
         auto right = t.plan["joinTrack"].toString();
         auto joined = right.isEmpty() ? nullptr : std::make_shared<SourceFile>(s.trackRoot.getChildFile(right), readBuffer);
-        sources->routes.push_back({t.name, std::make_shared<SourceFile>(file, readBuffer), std::move(joined), {}});
+        sources->routes.push_back({t.name, std::make_shared<SourceFile>(file, readBuffer), std::move(joined), {},
+                                   std::llround(double(t.plan["timelineStart"]) * rate),
+                                   std::llround(double(t.plan["joinPlan"]["timelineStart"]) * rate)});
         auto nc = std::max(1, int(t.data["channels"]));
         lanes += right.isEmpty() ? nc + std::max(2, nc) : 4;
         if (t.parent.isEmpty()) originals += file.getSize();

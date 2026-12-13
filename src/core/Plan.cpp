@@ -58,6 +58,25 @@ String microphoneGroup(const Track &t) {
     return t.partner.isEmpty() ? t.name : std::min(t.name, t.partner);
 }
 namespace {
+bool residualDrumBleed(const Track &target, const Track &key, double spill) {
+    const auto &levels = target.data["vocalLevels"], &other = key.data["vocalLevels"];
+    double hit = target.data["hitLevel"], spillDb = 20. * std::log10(spill);
+    int hold = int(std::ceil(std::clamp(2. * double(target.data["hitDecayMs"]), 80., 500.) / 20.));
+    auto offset = std::llround((double(target.plan["timelineStart"]) - double(key.plan["timelineStart"])) / .02);
+    std::vector<double> residual;
+    int ringing = 0;
+    for (int i = 0; i < levels.size(); ++i) {
+        double level = levels[i];
+        auto j = int64_t(i) + offset;
+        double pickup = j >= 0 && j < other.size() ? double(other[int(j)]) + spillDb : silenceDb;
+        if (level > hit - 6. && level > pickup + 5.) ringing = i + hold;
+        if (i >= ringing && level > pickup + 5. && level > -63.) residual.push_back(level);
+    }
+    if (residual.size() < 3) return false;
+    auto median = residual.begin() + residual.size() / 2;
+    std::nth_element(residual.begin(), median, residual.end());
+    return hit - *median >= 12.;
+}
 double lowest(const var &d, bool drum) {
     const auto &s = d.hasProperty("activeLowSpectrum") ? d["activeLowSpectrum"] : d["lowSpectrum"];
     double step = d["lowBinHz"], top = silenceDb;
@@ -452,6 +471,13 @@ void applyPlans(Review &r, const Session &session, const var &state) {
                 t.enabled = false;
     }
     std::map<String, double> groupCut;
+    long double origin = std::numeric_limits<long double>::infinity();
+    auto timestamp = [](const Track &t) {
+        return (long double)(juce::int64)t.data["timeReference"] / (double)t.data["rate"];
+    };
+    for (const auto &t : r.tracks)
+        if (!t.removed && t.data.hasProperty("timeReference") && (double)t.data["rate"] > 0)
+            origin = std::min(origin, timestamp(t));
     std::map<String, int> microphones;
     for (auto &t : r.tracks) {
         t.sourceGroup = microphoneGroup(t);
@@ -479,6 +505,8 @@ void applyPlans(Review &r, const Session &session, const var &state) {
                 put(type, p.name, op);
             }
         t.plan = object();
+        if (!t.removed && t.data.hasProperty("timeReference") && (double)t.data["rate"] > 0)
+            put(t.plan, "timelineStart", double(timestamp(t) - origin));
         t.joinedTo.clear();
         if (t.enabled && !t.removed && checked(t, "L/R pair") && t.partner.isNotEmpty()) {
             auto ws = tokens(t.name);
@@ -646,6 +674,11 @@ void applyPlans(Review &r, const Session &session, const var &state) {
         if (!closeDrum(target)) continue;
         juce::Array<var> refs;
         double bleedPeak=silenceDb;
+        const auto targetKind = types()[target.classification.type].name;
+        bool sidechainDrum = targetKind == "Kick" || targetKind == "Snare";
+        var sidechain;
+        const Track *keyMic = nullptr;
+        double keyLevel = -48.;
         for (const auto& mic : r.tracks) {
             if (!closeDrum(mic) || target.name==mic.name || mic.sourceGroup==target.sourceGroup) continue;
             auto& ref=mic.data["waveMax"]; auto& src=target.data["waveMax"];
@@ -653,12 +686,15 @@ void applyPlans(Review &r, const Session &session, const var &state) {
             auto secondsPerBin=[](const Track& t,int n) {
                 return (double)t.data["samples"]/std::max(1.,(double)t.data["rate"])/n;
             };
-            double ratio=secondsPerBin(mic,ref.size())/std::max(1.e-12,secondsPerBin(target,src.size()));
+            double targetBin = std::max(1.e-12, secondsPerBin(target,src.size()));
+            double ratio=secondsPerBin(mic,ref.size())/targetBin;
+            double shift = (double(mic.plan["timelineStart"]) - double(target.plan["timelineStart"])) / targetBin;
             double refPeak=std::pow(10.,(double)mic.data["samplePeak"]/20.);
             double ownPeak=std::pow(10.,(double)target.data["samplePeak"]/20.);
             std::vector<double> estimates;
             for (int j=0;j<ref.size();++j) {
-                int k=(int)std::floor((j+.5)*ratio);
+                auto k=(int64_t)std::floor((j+.5)*ratio + shift);
+                if(k<0) continue;
                 if(k>=src.size()) break;
                 double x=std::max((double)ref[j],-(double)mic.data["waveMin"][j]);
                 double y=std::max((double)src[k],-(double)target.data["waveMin"][k]);
@@ -670,9 +706,38 @@ void applyPlans(Review &r, const Session &session, const var &state) {
             // Reject unrelated hits: repeated reference-dominant bins must agree on pickup level.
             if(spill<.015 || spill>.75 || estimates[estimates.size()*3/4]-estimates[estimates.size()/4]>spill*.85) continue;
             auto corrections=object();
-            for(auto key:{"dc","mono","polarity","hum","duiQi"}) put(corrections,key,mic.plan[key]);
+            for(auto key:{"dc","mono","polarity","hum","duiQi","timelineStart"}) put(corrections,key,mic.plan[key]);
             refs.add(props({{"name",mic.name},{"corrections",corrections},{"spill",spill},{"pcmHash",mic.data["pcmHash"]}}));
             bleedPeak=std::max(bleedPeak,powerDb(spill*spill*refPeak*refPeak));
+            double pickup = powerDb(spill*spill*refPeak*refPeak);
+            if (sidechainDrum && types()[mic.classification.type].name == (targetKind == "Kick" ? "Snare" : "Kick") &&
+                pickup > keyLevel && pickup > double(target.data.getProperty("gap", -80.)) + 4.) {
+                sidechain = refs.getLast();
+                keyMic = &mic;
+                keyLevel = pickup;
+            }
+        }
+        if (sidechainDrum) {
+            auto gate = target.plan["zaoYinMen"];
+            auto defaults = gate["proposed"];
+            auto type = preset["types"][juce::Identifier(targetKind)]["zaoYinMen"];
+            auto version = preset["types"][juce::Identifier(target.classification.label())]["zaoYinMen"];
+            auto proposeValue = [&](const char *key, var setting) {
+                put(defaults, key, version.getProperty(key, type.getProperty(key, setting)));
+            };
+            proposeValue("sc", sidechain.isObject() && !raw && base != "Clean only");
+            proposeValue("scRange", 18.);
+            if (sidechain.isObject()) {
+                put(target.plan, "scGuide", sidechain);
+                proposeValue("range", (bool)defaults["enabled"] && residualDrumBleed(target, *keyMic, sidechain["spill"]) ? 4. : 0.);
+                proposeValue("enabled", !raw && base != "Clean only");
+                put(defaults, "offered", true);
+            }
+            auto applied = defaults.clone();
+            overlayProperties(applied, gate["user"]);
+            put(applied, "scAvailable", sidechain.isObject());
+            if (!sidechain.isObject()) put(applied, "sc", false);
+            put(gate, "value", applied);
         }
         // Propose only when repeatable spill peaks exceed -48 dBFS. Never enable a session implicitly.
         bool offered=bleedPeak > -48.;
@@ -684,6 +749,32 @@ void applyPlans(Review &r, const Session &session, const var &state) {
         if(offered)target.warnings.push_back({"Bleed reduction","Reduce drum bleed",
             String(bleedPeak,1)+" dBFS",Warning::amber,drumBus,(bool)v["enabled"]});
     }
+    // A soft hit on the top/inside mic also holds the other mics of that source open.
+    std::map<String, std::set<double>> groupHits;
+    for (const auto &t : r.tracks) {
+        auto guide = t.plan["scGuide"];
+        if (!guide.isObject() || microphones[t.sourceGroup] < 2) continue;
+        auto mic = std::find_if(r.tracks.begin(), r.tracks.end(), [&](const auto &m) { return m.name == guide["name"].toString(); });
+        if (mic == r.tracks.end()) continue;
+        auto &levels = t.data["vocalLevels"], &other = mic->data["vocalLevels"];
+        double start = t.plan["timelineStart"], keyStart = mic->plan["timelineStart"];
+        double spillDb = powerDb(std::pow(double(guide["spill"]), 2));
+        double floor = std::max(-75., double(t.data["gap"]) + 6.);
+        for (int i = 0; i < levels.size(); ++i) {
+            double at = start + i * .02;
+            auto j = std::llround((at - keyStart) / .02);
+            double keyDb = j >= 0 && j < other.size() ? double(other[int(j)]) : silenceDb;
+            if (double(levels[i]) > std::max(floor, keyDb + spillDb + 5.) &&
+                (!i || double(levels[i]) > double(levels[i-1]) + 3.))
+                groupHits[t.sourceGroup].insert(at);
+        }
+    }
+    for (auto &t : r.tracks)
+        if (t.plan.hasProperty("scGuide") && groupHits.count(t.sourceGroup)) {
+            juce::Array<var> hits;
+            for (double at : groupHits[t.sourceGroup]) hits.add(at);
+            put(t.plan, "scGroupHits", hits);
+        }
     for(auto& t:r.tracks){
         auto guide=value(t.plan["duiQi"])["guide"].toString();
         if(guide.isEmpty() && types()[t.classification.type].name=="Lead vocal double")

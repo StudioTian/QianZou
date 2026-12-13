@@ -77,13 +77,14 @@ struct Set {
             value(x, "CurrentStart", start);
             value(x, "CurrentEnd", end);
             auto &loop = child(x, "Loop");
-            value(loop, "LoopStart", start);
-            value(loop, "LoopEnd", end);
+            auto origin = p.beats(t.mediaStart);
+            value(loop, "LoopStart", start - origin);
+            value(loop, "LoopEnd", end - origin);
             value(loop, "StartRelative", 0);
             value(loop, "LoopOn", "false");
-            value(loop, "OutMarker", end);
+            value(loop, "OutMarker", end - origin);
             value(loop, "HiddenLoopStart", 0);
-            value(loop, "HiddenLoopEnd", end);
+            value(loop, "HiddenLoopEnd", end - origin);
             value(x, "Name", t.name);
             value(x, "Color", palette(t.colour));
             value(x, "Disabled", "false");
@@ -118,18 +119,19 @@ struct Set {
             value(f, "RelativePath", t.path);
             value(f, "Path", p.folder.getChildFile(t.path).getFullPathName());
             value(f, "Type", 1);
-            value(sample, "DefaultDuration", String((juce::int64)std::llround(p.duration * p.rate)));
+            value(sample, "DefaultDuration", String((juce::int64)std::llround(t.mediaDuration * p.rate)));
             value(sample, "DefaultSampleRate", p.rate);
             value(x, "IsWarped", "false");
             auto &warp = child(x, "WarpMarkers");
-            for (auto [at, bpm] : p.tempos) {
+            auto warpAt = [&](double at) {
                 auto &m = indexed(warp, "WarpMarker", next++);
-                m.setAttribute("SecTime", at);
-                m.setAttribute("BeatTime", p.beats(at));
-            }
-            auto &last = indexed(warp, "WarpMarker", next++);
-            last.setAttribute("SecTime", p.duration);
-            last.setAttribute("BeatTime", p.beats(p.duration));
+                m.setAttribute("SecTime", at - t.mediaStart);
+                m.setAttribute("BeatTime", p.beats(at) - origin);
+            };
+            warpAt(t.mediaStart);
+            for (auto [at, bpm] : p.tempos)
+                if (at > t.mediaStart && at < t.mediaStart + t.mediaDuration) warpAt(at);
+            warpAt(t.mediaStart + t.mediaDuration);
             auto &fades = child(x, "Fades");
             value(fades, "FadeInLength", p.beats(c.start + c.fadeIn) - start);
             value(fades, "FadeOutLength", end - p.beats(c.end - c.fadeOut));
@@ -153,7 +155,7 @@ void writeLiveSet(const File &out, const Project &p) {
     for (auto &t : p.tracks) {
         if (group == -1 || family != t.family) {
             family = t.family;
-            group = set.track(tracks, "GroupTrack", family, -1, t.colour, 1, 0, false).getIntAttribute("Id");
+            group = set.track(tracks, "GroupTrack", family, -1, t.colour, 1, 0, family == "Originals").getIntAttribute("Id");
         }
         auto &tr =
             set.track(tracks, t.midi ? "MidiTrack" : "AudioTrack", t.name, group, t.colour, t.gain, t.pan, t.mute);

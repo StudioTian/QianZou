@@ -53,6 +53,7 @@ inline var value(const var &op) { return op["value"]; }
 inline bool enabled(const var &op) { return (bool)op["value"]["enabled"]; }
 void overlayProperties(var &dest, const var &source);
 Audio readAudio(const File &, double &rate);
+Audio readAudioWindow(const File &, int rate, int64_t start, size_t frames);
 Audio resample(const Audio &, double from, double to, const Cancel &cancel = {});
 Audio resampleWindow(const Audio &, double from, double to, int64_t inputStart, int64_t outputStart, size_t frames,
                      const Cancel &cancel = {});
@@ -61,6 +62,8 @@ void applyQuLouYin(Audio &target, const Audio &references, double amount);
 void filter(Audio &, double rate, double hz, int slope, bool highPass, bool zeroPhase);
 void subtractHum(Audio &, double rate, int mains, bool notch);
 void applyZaoYinMen(Audio &, double rate, const var &params);
+void applyDrumSidechain(Audio &, const Audio &key, double rate, double spill, double floorDb,
+                        double rangeDb, bool snare, double releaseMs, const var &groupHits = {});
 std::vector<Clip> quChuJingYinClips(const Audio &, double rate, const var &params);
 void applyClips(Audio &, double rate, const std::vector<Clip> &);
 struct Prepared {
@@ -79,7 +82,8 @@ Levels finishAudio(Audio &, double rate, double &gainDb, double ceiling, const v
 Levels processOutput(Audio &, double rate, double gainDb, double ceiling, const var &xiaoFengQi,
                      XiaoFengQiReading *, const Track *, XiaoGuoQiChuanJieResult *, const Cancel &, bool inputOnly);
 double finalLevelTrim(const Levels &, const Track *, double ceiling);
-Levels applyFinalLevel(Audio &, double rate, double trim, const Levels &before);
+Levels applyFinalLevel(Audio &, double rate, double trim, const Levels &before,
+                       const std::function<void(const Audio &)> &samplesReady = {});
 void writeWaveHeader(juce::OutputStream &, const juce::MemoryOutputStream &chunks, uint64_t dataBytes,
                      uint64_t frames);
 struct RenderOptions {
@@ -97,6 +101,7 @@ struct RenderOptions {
     bool snapToGrid = false, drumMidi=true, spikes=false, click=false, levelEnvelope=true;
     std::optional<bool> splitParts;
     bool forceSerial = false;
+    bool originals = false, liveChains = false;
 };
 struct RenderResult {
     File folder;
@@ -110,6 +115,11 @@ struct Audition {
     Audio before, after;
     double rate = 0, start = 0, yinLiangPiPeiGain = 1;
 };
+struct AuditionStream {
+    std::function<double()> position;
+    std::function<void(Audition)> publish;
+};
 Audition preview(const Session &, const Review &, const Track &, const Settings &, double seconds = 12,
-                 int outputRate = 0);
+                 int outputRate = 0, double from = -1., bool wholeTrack = false, const Cancel &cancel = {},
+                 const AuditionStream *stream = nullptr);
 } // namespace qianzou

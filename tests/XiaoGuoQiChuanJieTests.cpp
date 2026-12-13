@@ -279,6 +279,44 @@ int xiaoGuoQiChuanJieTests(const File &root) {
     auto sessionReview = review(session, measurements, {}, sessionState);
     auto primary = sessionReview.tracks.front();
     {
+        RenderOptions o;
+        o.destination = root.getChildFile("Live rack");
+        o.liveChains = o.originals = true;
+        auto folder = renderSession(session, sessionReview, settings, o).folder;
+        auto manifest = [&] { return juce::JSON::parse(folder.getChildFile("Report/report.json")); };
+        auto row = manifest()["outputs"][0];
+        auto device = row["devices"][0];
+        auto preset = folder.getChildFile(device["path"].toString());
+        juce::ZipFile zip(folder.findChildFiles(File::findFiles, false, "*.dawproject")[0]);
+        auto packed = zip.getIndexOfFileName(device["path"]);
+        expect(row["devices"].size() == 1 && packed >= 0 && preset.existsAsFile(), "portable FX state in both destinations");
+        std::unique_ptr<juce::InputStream> state(zip.createStreamForEntry(packed));
+        auto external = preset.createInputStream();
+        expect(juce::SHA256(*external) == juce::SHA256(*state), "Reaper preset matches the embedded VST3 state");
+        std::unique_ptr<juce::InputStream> xml(zip.createStreamForEntry(zip.getIndexOfFileName("project.xml")));
+        auto projectXml = xml->readEntireStreamAsString();
+        expect(projectXml.contains("<Vst3Plugin") && projectXml.contains("deviceName=\"" + device["name"].toString() + "\"") &&
+               int(row["xiaoGuoQiChuanJieLatencySamples"]) == 0,
+               "live VST3 device on dry project track");
+        auto parsed = juce::XmlDocument::parse(projectXml);
+        auto *folderTrack = parsed->getChildByName("Structure")->getChildByAttribute("name", "Originals");
+        expect(folderTrack && folderTrack->getChildByName("Channel")->getChildByName("Mute")->getBoolAttribute("value"),
+               "original tracks route through a muted DAWproject group");
+        auto printed = sessionReview;
+        printed.tracks.front().plan = primary.plan.clone();
+        auto cfg = value(printed.tracks.front().plan["xiaoGuoQiChuanJie"]);
+        for (int pass = 0; pass < 4; ++pass) {
+            put(cfg,"mix",pass == 0 ? 75. : 100.);
+            put(cfg,"bands",pass == 1 ? var(juce::Array<var>{bell}) : var(juce::Array<var>{}));
+            o.liveSet = pass == 2;
+            o.aaf = pass == 3;
+            renderSession(session, printed, settings, o);
+            auto fallback = manifest()["outputs"][0];
+            expect(!fallback.hasProperty("devices") && int(fallback["xiaoGuoQiChuanJieLatencySamples"]) == 32 &&
+                   !preset.existsAsFile(), "wet mix, Emphasis, Live Set and AAF print the chain");
+        }
+    }
+    {
         auto pair = sessionReview;
         auto second = primary;
         second.name = second.sourceGroup = "Second keys.wav";

@@ -531,6 +531,9 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
     put(v, "size", size);
     put(v, "mtime", mtime);
     put(v, "rate", rate);
+    auto stamp = reader->metadataValues.getValue(juce::WavAudioFormat::bwavTimeReference, {});
+    if (stamp.isNotEmpty())
+        put(v, "timeReference", stamp.getLargeIntValue());
     put(v, "samples", length);
     put(v, "channels", nc);
     put(v, "bits", bits);
@@ -597,6 +600,8 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
         longestGap = std::max(longestGap, runGap);
     }
     put(v, "longestGap", longestGap * hop / rate);
+    auto first = std::find_if(energy.begin(), energy.end(), [&](double e) { return e > threshold; });
+    put(v, "firstNote", first == energy.end() ? 0. : (first - energy.begin()) * hop / rate);
     put(v, "lowBinHz", lowStep);
     storeDengHuaQiMeasurements(v,dengHuaQiScans,avg,rate/2048);
     put(v, "spectrum", arrayOf(avg));

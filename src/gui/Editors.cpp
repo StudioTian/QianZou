@@ -511,7 +511,8 @@ class RenderPanel final : public EditorPanel {
         discard.setButtonText("CANCEL");
         for (juce::Component *p : std::initializer_list<juce::Component *>{
                  &destination, &browse, &rate,   &bits,  &quChuJingYin, &pan,    &mode, &reaper, &grid,   &level,
-                 &click,       &midi,   &spikes, &parts, &daw,   &cubase, &live, &aaf,    &target, &protect})
+                 &click,       &midi,   &spikes, &parts, &daw,   &cubase, &live, &aaf,    &target, &protect,
+                 &originals, &liveChains})
             addAndMakeVisible(p);
         auto saved = ctx.state["sessionOptions"]["render"];
         destination.setText(saved["destination"].toString());
@@ -529,6 +530,9 @@ class RenderPanel final : public EditorPanel {
         live.setToggleState(saved["liveSet"], juce::dontSendNotification);
         aaf.setToggleState(saved["aaf"], juce::dontSendNotification);
         protect.setToggleState(saved.getProperty("protectEdits", true), juce::dontSendNotification);
+        originals.setToggleState(saved["originals"], juce::dontSendNotification);
+        requestedLiveChains = saved["liveChains"];
+        liveChains.onClick = [this] { requestedLiveChains = liveChains.getToggleState(); };
         options(target, {"For Pro Tools", "For Logic"},
                 (bool)saved.getProperty("logic", RenderOptions{}.logic) ? "For Logic" : "For Pro Tools");
         requestedBits = bits.getSelectedId();
@@ -593,6 +597,7 @@ class RenderPanel final : public EditorPanel {
         boundsRow(a.removeFromTop(28), {&midi, &spikes, &protect});
         boundsRow(a.removeFromTop(28), {&reaper, &daw, &cubase});
         boundsRow(a.removeFromTop(28), {&live, &aaf, &target});
+        boundsRow(a.removeFromTop(28), {&originals, &liveChains});
         info = a.removeFromTop(60);
     }
     void paint(Graphics &g) override {
@@ -642,6 +647,10 @@ class RenderPanel final : public EditorPanel {
         put(cfg, "aaf", o.aaf);
         put(cfg, "logic", o.logic);
         put(cfg, "protectEdits", o.protectEdits);
+        o.originals = originals.getToggleState();
+        o.liveChains = liveChains.getToggleState();
+        put(cfg, "originals", o.originals);
+        put(cfg, "liveChains", requestedLiveChains);
         put(cfg, "bits", bits.getItemText(requestedBits - 1));
         put(cfg, "levelEnvelope", requestedLevel == 1);
         write("sessionOptions", "render", cfg);
@@ -658,7 +667,11 @@ class RenderPanel final : public EditorPanel {
     juce::ToggleButton daw{"DAWproject"}, cubase{"For Cubase (Track Archive)"}, live{"Ableton Live Set"},
         aaf{"AAF + MIDI (beta)"}, protect{"Protect DAW edits"};
     int requestedBits = 1, requestedLevel = 1;
+    bool requestedLiveChains = false;
+    juce::ToggleButton originals{"Copy originals to muted folder"}, liveChains{"Live FX chains in DAWproject"};
     void updateFormats() {
+        liveChains.setEnabled(daw.getToggleState() && !aaf.getToggleState() && !live.getToggleState());
+        liveChains.setToggleState(liveChains.isEnabled() && requestedLiveChains, juce::dontSendNotification);
         cubase.setEnabled(daw.getToggleState());
         target.setEnabled(aaf.getToggleState());
         bool force24 = aaf.getToggleState() && target.getSelectedId() == 1;

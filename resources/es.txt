@@ -937,3 +937,8 @@ countries: ES
 "ROUGH MIX" = "MEZCLA RÁPIDA"
 "FX CHAIN" = "CADENA DE EFECTOS"
 "FX CHAINS" = "CADENAS FX"
+"SC" = "SC"
+"SC Range" = "Rango SC"
+"Copy originals to muted folder" = "Copiar originales a una carpeta silenciada"
+"Live FX chains in DAWproject" = "Cadenas de efectos en vivo en DAWproject"
+"BWF time reference {0} s" = "Referencia de tiempo BWF {0} s"

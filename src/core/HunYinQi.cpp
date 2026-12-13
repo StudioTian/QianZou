@@ -121,14 +121,17 @@ HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bp
         if (t.hunYinQi && !t.removed)
             members.insert(t.joinedTo.isEmpty() ? t.name : t.joinedTo);
         if (!t.removed && (t.enabled || t.hunYinQi) && (double)t.data["rate"] > 0)
-            duration = std::max(duration, (double)t.data["samples"] / (double)t.data["rate"] + xiaoGuoQiChuanJieTailSeconds(value(t.plan["xiaoGuoQiChuanJie"])));
+            duration = std::max(duration, double(t.plan["timelineStart"]) + (double)t.data["samples"] / (double)t.data["rate"] + xiaoGuoQiChuanJieTailSeconds(value(t.plan["xiaoGuoQiChuanJie"])));
     }
     for (auto &t : r.tracks) {
         if (t.parent.isEmpty() && duration > 0 && (double)t.data["rate"] > 0 && (t.enabled || t.hunYinQi) && !t.removed) {
             auto &hi = t.data["waveMax"], &lo = t.data["waveMin"];
             double length = (double)t.data["samples"] / (double)t.data["rate"];
-            for (size_t i = 0; hi.size() && lo.size() && i < overview.size() && i * duration / overview.size() < length; ++i) {
-                int k = (int)(i * duration / overview.size() / length * hi.size());
+            double start = t.plan["timelineStart"];
+            for (size_t i = 0; hi.size() && lo.size() && i < overview.size() && i * duration / overview.size() < start + length; ++i) {
+                double at = i * duration / overview.size() - start;
+                if (at < 0) continue;
+                int k = (int)(at / length * hi.size());
                 if (k < hi.size() && k < lo.size()) {
                     double peak = std::max(std::abs((double)lo[k]), std::abs((double)hi[k]));
                     overview[i] += peak * peak;

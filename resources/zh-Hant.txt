@@ -937,3 +937,8 @@ countries: TW HK
 "ROUGH MIX" = "粗混"
 "FX CHAIN" = "效果器串接"
 "FX CHAINS" = "效果器串接"
+"SC" = "SC"
+"SC Range" = "SC 衰減範圍"
+"BWF time reference {0} s" = "BWF 時間參考 {0} 秒"
+"Copy originals to muted folder" = "複製原始音軌至靜音資料夾"
+"Live FX chains in DAWproject" = "在 DAWproject 中保留即時效果器串接"

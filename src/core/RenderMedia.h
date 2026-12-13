@@ -20,6 +20,7 @@ std::vector<int64_t> beatFrames(const var &, int rate, size_t length, size_t lea
 struct RefTiming {
     double offset = 0;
     int agreed = 0, tested = 0;
+    bool timestamped = false;
     String description() const;
 }; // reference read time = session time + offset
 RefTiming compareReference(const std::vector<double> &sum, const std::vector<double> &reference, double rate);

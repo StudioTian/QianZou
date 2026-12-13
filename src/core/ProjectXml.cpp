@@ -36,9 +36,9 @@ Xml &track(Xml &parent, String name, String id, String content, String rgb, Stri
     c.setAttribute("audioChannels", channels);
     if (destination.isNotEmpty())
         c.setAttribute("destination", destination + "-channel");
+    child(c, "Mute").setAttribute("value", muted ? "true" : "false");
     parameter(c, "Pan", (pan + 1.) * .5, "normalized");
     parameter(c, "Volume", gain, "linear");
-    child(c, "Mute").setAttribute("value", muted ? "true" : "false");
     return t;
 }
 } // namespace
@@ -61,16 +61,37 @@ void writeDawProject(const File &out, const Project &p) {
     lanes.setAttribute("timeUnit", "seconds");
     String family, groupId;
     Xml *group = nullptr;
+    juce::ZipFile::Builder zip;
     for (size_t i = 0; i < p.tracks.size(); ++i) {
         auto &t = p.tracks[i];
         String id = "track-" + String((int)i + 1);
         if (!group || family != t.family) {
             family = t.family;
             groupId = "group-" + String((int)i + 1);
-            group = &track(structure, family, groupId, "tracks", t.colour, "regular", "master", 2, 1, 0, false);
+            group = &track(structure, family, groupId, "tracks", t.colour, "regular", "master", 2, 1, 0, family == "Originals");
         }
-        track(*group, t.name, id, t.midi ? "notes" : "audio", t.colour, "regular", groupId,
+        auto &channelTrack = track(*group, t.name, id, t.midi ? "notes" : "audio", t.colour, "regular", groupId,
               t.midi ? 2 : t.channels, t.gain, t.pan, t.mute);
+        if (auto *slots = t.devices.getArray(); slots && !slots->isEmpty()) {
+            auto *channel = channelTrack.getChildByName("Channel");
+            auto *devices = new Xml("Devices");
+            channel->prependChildElement(devices);
+            for (auto &slot : *slots) {
+                juce::MemoryBlock bytes;
+                if (!bytes.fromBase64Encoding(slot["preset"].toString()) || bytes.getSize() < 48)
+                    throw std::runtime_error("Invalid live plugin preset");
+                auto &device = named(*devices, "Vst3Plugin", slot["name"]);
+                device.setAttribute("deviceName", slot["name"].toString());
+                device.setAttribute("deviceID", String::fromUTF8(static_cast<const char *>(bytes.getData()) + 8, 32));
+                device.setAttribute("deviceRole", "audioFX");
+                child(device, "Enabled").setAttribute("value", (bool)slot["bypass"] ? "false" : "true");
+                auto &state = child(device, "State");
+                auto path = slot["path"].toString();
+                state.setAttribute("path", path);
+                state.setAttribute("external", "false");
+                zip.addEntry(std::make_unique<juce::MemoryInputStream>(bytes, true), 6, path, juce::Time(2000, 0, 1, 0, 0));
+            }
+        }
         auto &lane = child(lanes, "Lanes");
         lane.setAttribute("track", id);
         auto &clips = child(lane, "Clips");
@@ -79,7 +100,7 @@ void writeDawProject(const File &out, const Project &p) {
             clip.setAttribute("time", c.start);
             clip.setAttribute("duration", c.end - c.start);
             clip.setAttribute("contentTimeUnit", "seconds");
-            clip.setAttribute("playStart", c.start);
+            clip.setAttribute("playStart", c.start - t.mediaStart);
             if (c.fadeIn > 0)
                 clip.setAttribute("fadeInTime", c.fadeIn);
             if (c.fadeOut > 0)
@@ -99,7 +120,7 @@ void writeDawProject(const File &out, const Project &p) {
                 auto &audio = child(clip, "Audio");
                 audio.setAttribute("channels", t.channels);
                 audio.setAttribute("sampleRate", p.rate);
-                audio.setAttribute("duration", p.duration);
+                audio.setAttribute("duration", t.mediaDuration);
                 audio.setAttribute("algorithm", "raw");
                 auto &file = child(audio, "File");
                 file.setAttribute("external", "true");
@@ -131,7 +152,6 @@ void writeDawProject(const File &out, const Project &p) {
     child(meta, "Title").addTextElement(p.title);
     if (p.key.isNotEmpty())
         child(meta, "Comment").addTextElement("Key: " + p.key);
-    juce::ZipFile::Builder zip;
     packXml(zip, "project.xml", xml);
     packXml(zip, "metadata.xml", meta);
     auto stream = out.createOutputStream();

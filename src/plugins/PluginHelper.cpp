@@ -315,9 +315,11 @@ struct Host {
     }
     var capture() {
         auto result = chain.clone();
+        set(result, "inputGain", gain);
         auto *plugins = result["plugins"].getArray();
         for (int i = 0; i < (int)slots.size(); ++i) {
             auto e = plugins->getReference(i);
+            set(e, "effectiveBypass", slots[i]->bypass);
             MemoryBlock m;
             slots[i]->plugin->getStateInformation(m);
             set(e, "state", m.toBase64Encoding());

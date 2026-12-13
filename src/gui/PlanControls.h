@@ -61,7 +61,7 @@ inline String opText(const String &key, const var &op, const Track &t, double ma
     if (key == "gain")
         return String(estimatedGain(t, maxBoost), 1) + " dB";
     if (key == "zaoYinMen")
-        return unitLabel(v["threshold"], " dB");
+        return unitLabel(0. - double(v["range"]), " dB") + ((bool)v["sc"] ? " · SC"_js : String{});
     if (key == "quChuJingYin")
         return v["preset"].toString();
     return unitLabel(v["hz"], " Hz");
@@ -291,6 +291,15 @@ class ProcessCard final : public juce::Component {
         } else if (key == "zaoYinMen") {
             knob("threshold", "Threshold", -100, 0, .5, " dB");
             knob("range", "Range", 0, 90, 1, " dB");
+            if (v.hasProperty("scRange")) {
+                knob("scRange", "SC Range", 0, 90, 1, " dB");
+                auto *sc = switches.add(new juce::TextButton("SC"));
+                addAndMakeVisible(sc);
+                sc->setClickingTogglesState(true);
+                sc->setToggleState(v["sc"], juce::dontSendNotification);
+                sc->setEnabled((bool)v["scAvailable"]);
+                sc->onClick = [this, sc] { set("sc", sc->getToggleState()); };
+            }
             knob("hold", "Hold", 0, 1500, 1, " ms");
             knob("release", "Release", 1, 2000, 1, " ms");
             if (full) {
@@ -315,6 +324,7 @@ class ProcessCard final : public juce::Component {
         auto a = getLocalBounds().reduced(4);
         auto header = a.removeFromTop(std::min(22, a.getHeight()));
         reset.setBounds(header.removeFromRight(24));
+        if (key == "zaoYinMen" && !switches.isEmpty()) switches[0]->setBounds(header.removeFromRight(36));
         if (more.isVisible())
             more.setBounds(header.removeFromRight(25));
         power.setBounds(header);
@@ -328,7 +338,7 @@ class ProcessCard final : public juce::Component {
             optionA.setBounds(row.removeFromLeft(w));
             optionB.setBounds(row);
         }
-        if (!switches.isEmpty()) {
+        if (!switches.isEmpty() && key != "zaoYinMen") {
             auto row = a.removeFromBottom(std::min(20, a.getHeight()));
             auto w = row.getWidth() / switches.size();
             for (auto *button : switches) button->setBounds(row.removeFromLeft(w).reduced(1, 0));

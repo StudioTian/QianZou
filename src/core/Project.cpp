@@ -38,6 +38,9 @@ Project makeProject(const File &folder, const juce::Array<var> &rows, const var 
         t.colour = row["colour"].toString();
         t.path = row["path"].toString();
         t.channels = row.getProperty("channels", 1);
+        t.mediaStart = row["mediaStart"];
+        t.mediaDuration = row.getProperty("mediaDuration", length);
+        t.devices = row["devices"];
         t.midi = row["midi"];
         t.events = row["events"];
         t.note = row["note"];
@@ -65,7 +68,7 @@ Project makeProject(const File &folder, const juce::Array<var> &rows, const var 
                     item(c[0], c[1], quChuJingYinMode == "Clips" ? (double)c[2] : 0.,
                          quChuJingYinMode == "Clips" ? (double)c[3] : 0.);
         } else
-            item(0, length, 0, 0);
+            item(t.mediaStart, std::min(length, t.mediaStart + t.mediaDuration), 0, 0);
     }
     return p;
 }

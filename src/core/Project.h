@@ -11,6 +11,8 @@ struct ProjectTrack {
     std::vector<GainPoint> envelope;
     var events;
     StringArray monoPaths;
+    double mediaStart = 0, mediaDuration = 0;
+    var devices;
 };
 struct Project {
     File folder;

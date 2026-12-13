@@ -76,9 +76,12 @@ class Workbench final : public juce::Component, private juce::Timer {
     std::future<RenderResult> exporting;
     std::atomic<double> renderProgress{};
     std::atomic<bool> cancelRender{};
-    unsigned revision = 0, planningRevision = 0, auditionRevision = 0, activeAudition = 0;
+    unsigned revision = 0, planningRevision = 0, activeAudition = 0;
+    std::atomic<unsigned> auditionRevision{0};
+    double auditionDue = 0;
+    bool previewSectionReady = false;
     juce::Component::SafePointer<juce::DialogWindow> progressDialog;
-    bool replanPending = false, wantAfter = false, wantYinLiangPiPei = false, listenOnReady = false, loopPreview = false;
+    bool replanPending = false, wantAfter = false, wantYinLiangPiPei = true, listenOnReady = false, loopPreview = false;
     String auditionTrack;
     String previewKey, queuedPreviewKey;
     File lastOutput;

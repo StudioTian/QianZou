@@ -423,6 +423,23 @@ int projectTests(const File &root, const Session &session, Review review, const 
     check(report()["projectFiles"].getProperty(title + ".als", {})["path"].toString() == title + ".als" &&
               liveXml(file(".als")),
           "explicit overwrite replaces managed canonical file");
+    o.originals = true;
+    renderSession(session, review, settings, o);
+    auto originalsLive = liveXml(file(".als"));
+    auto folders = find(*originalsLive, "GroupTrack");
+    auto originals = std::find_if(folders.begin(), folders.end(), [&](const auto *track) {
+        return path(*track, "Name/EffectiveName").getStringAttribute("Value") == "Originals";
+    });
+    check(originals != folders.end() && !path(**originals, "DeviceChain/Mixer/Speaker/Manual").getBoolAttribute("Value"),
+          "Live originals group is muted");
+    auto children = find(*originalsLive, "AudioTrack");
+    check(std::count_if(children.begin(), children.end(), [&](const auto *track) {
+              return child(*track, "TrackGroupId").getIntAttribute("Value") == (*originals)->getIntAttribute("Id");
+          }) == 2, "Live references both original recordings under that group");
+    cfbtest::Reader originalsAaf(file(".aaf"));
+    check(originalsAaf.folders.contains(storage + "/Mobs-1901{1}") &&
+              !originalsAaf.folders.contains(storage + "/Mobs-1901{2}"),
+          "enabling originals keeps muted source tracks out of AAF");
     std::cout << "Project exporters, compound streams and protected re-render: " << check.count
               << " checks passed\n";
     return check.count;

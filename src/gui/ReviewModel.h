@@ -264,6 +264,19 @@ inline std::vector<WarningRow> warningRows(const Review &r) {
 inline double spectrumX(double hz) { return std::log2(hz / 20.) / std::log2(1000.); }
 inline double tiltedDb(double db, double hz) { return db + 4.5 * std::log2(hz / 1000.); }
 inline double seekFraction(double x, double width) { return width > 0 ? std::clamp(x / width, 0., 1.) : 0.; }
+struct AuditionStretch {
+    double start = 0, end = 0;
+    bool selected() const { return end > start; }
+    static AuditionStretch drag(double a, double b) {
+        return std::abs(a-b) < .04 ? AuditionStretch{} : AuditionStretch{std::min(a,b), std::max(a,b)};
+    }
+    void click(double at, double length, const std::vector<double> &parts) {
+        if (!selected() || (at >= start && at < end)) return;
+        auto next = std::upper_bound(parts.begin(), parts.end(), at);
+        start = next == parts.begin() ? 0. : *std::prev(next);
+        end = next == parts.end() ? length : *next;
+    }
+};
 class MeterHold {
   public:
     using Pair = std::array<float, 2>;

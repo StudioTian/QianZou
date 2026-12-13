@@ -160,6 +160,9 @@ Audio corrected(const Session &s, const Track &t, double target, const Settings 
         subtractHum(a, target, (int)value(t.plan["hum"])["hz"], settings.humMethod == "notch");
     if (enabled(t.plan["duiQi"]) && !(bool)value(t.plan["duiQi"])["vocal"])
         applyMicDuiQi(a, target, value(t.plan["duiQi"]));
+    auto start = std::llround(double(t.plan["timelineStart"]) * target);
+    if (start > 0)
+        for (auto &lane : a) lane.insert(lane.begin(), size_t(start), 0.);
     return a;
 }
 int slopeOf(const var &v, bool hp) {
@@ -429,10 +432,48 @@ void subtractHum(Audio &a, double rate, int hz, bool notch) {
         }
     }
 }
+void applyDrumSidechain(Audio &audio, const Audio &key, double rate, double spill, double floorDb,
+                        double rangeDb, bool snare, double releaseMs, const var &groupHits) {
+    if (audio.empty() || key.empty() || spill <= 0 || rangeDb <= 0) return;
+    auto n = std::min(audio.front().size(), key.front().size());
+    auto hop = std::max<size_t>(1, frames(.003, rate));
+    double floor = amp(std::clamp(floorDb, -90., -12.)), minGain = amp(-rangeDb);
+    double gain = 1., lowGain = 1., pole = std::exp(-tau * 115. / rate);
+    std::vector<double> lows(audio.size());
+    size_t protectUntil = 0;
+    int hit = 0;
+    auto hold = frames(.001 * std::clamp(releaseMs, 20., 500.), rate);
+    for (size_t i = 0; i < n; i += hop) {
+        auto end = std::min(n, i + hop);
+        double targetPeak = 0, keyPeak = 0;
+        for (size_t j = i; j < end; ++j) {
+            for (auto &c : key) keyPeak = std::max(keyPeak, std::abs(c[j]));
+            for (auto &c : audio) targetPeak = std::max(targetPeak, std::abs(c[j]));
+        }
+        double predicted = spill * keyPeak;
+        while (hit < groupHits.size() && double(groupHits[hit]) * rate < end) {
+            protectUntil = end + hold;
+            ++hit;
+        }
+        if (targetPeak > std::max(floor * 2., predicted * 1.65))
+            protectUntil = end + hold;
+        double duck = predicted > floor ? std::clamp(floor / predicted, minGain, 1.) : 1.;
+        double wanted = i < protectUntil ? 1. : duck;
+        double bass = snare && i < protectUntil ? duck : 1.;
+        for (size_t j = i; j < end; ++j) {
+            gain += (wanted - gain) / double(end - j);
+            lowGain += (bass - lowGain) / double(end - j);
+            for (size_t c = 0; c < audio.size(); ++c) {
+                double x = audio[c][j];
+                lows[c] += (1. - pole) * (x - lows[c]);
+                audio[c][j] = gain * (x + (lowGain - 1.) * lows[c]);
+            }
+        }
+    }
+}
 void applyZaoYinMen(Audio &a, double rate, const var &v) {
-    if (a.empty())
+    if (a.empty() || (double)v.getProperty("range", 18.) == 0.)
         return;
-    // shortcut: self-keyed detection until inter-track bleed timing is available for kick/snare keying.
     Audio det = a;
     double hp = param(v, "detectHP", 20, 0, rate * .45), lp = param(v, "detectLP", 16000, 20, rate * .48);
     for (auto &s : det) {
@@ -622,10 +663,34 @@ Prepared prepareAudio(const Session &s, const Track &t, double rate, const Setti
         filter(p.audio, rate, v["hz"], slopeOf(v, hp), hp, !hp || phase != "Min");
     }
     if(stopBeforeZaoYinMen)return p;
-    if (enabled(t.plan["zaoYinMen"]))
-        applyZaoYinMen(p.audio, rate, value(t.plan["zaoYinMen"]));
+    if (enabled(t.plan["zaoYinMen"])) {
+        auto gate = value(t.plan["zaoYinMen"]);
+        auto guide = t.plan["scGuide"];
+        if (gate["sc"] && guide.isObject() && double(gate["scRange"]) > 0) {
+            Track key;
+            key.name = guide["name"].toString();
+            key.plan = guide["corrections"];
+            auto detector = corrected(s, key, rate, settings, cancel);
+            applyDrumSidechain(p.audio, detector, rate, guide["spill"], t.data.getProperty("gap", -80.),
+                               gate["scRange"], types()[t.classification.type].name == "Snare", gate["release"],
+                               t.plan["scGroupHits"]);
+        }
+        applyZaoYinMen(p.audio, rate, gate);
+    }
     if (cancel && cancel()) throw std::runtime_error("Cancelled");
-    applyDengHuaQi(p.audio, rate, value(t.plan["dengHuaQi"]), t.data);
+    auto measurements = t.data;
+    double offset = t.plan["timelineStart"];
+    if (offset > 0 && enabled(t.plan["dengHuaQi"])) {
+        measurements = copyObject(t.data);
+        for (auto key : {"sibilants", "plosives"}) {
+            auto events = t.data[key].clone();
+            if (auto *list = events.getArray())
+                for (auto &event : *list)
+                    for (auto bound : {"start", "end"}) put(event, bound, double(event[bound]) + offset);
+            put(measurements, key, events);
+        }
+    }
+    applyDengHuaQi(p.audio, rate, value(t.plan["dengHuaQi"]), measurements);
     if (enabled(t.plan["quChuJingYin"]))
         p.clips = quChuJingYinClips(p.audio, rate, value(t.plan["quChuJingYin"]));
     return p;
@@ -681,7 +746,8 @@ Levels finishAudio(Audio &a, double rate, double &gain, double ceiling, const va
     gain += trim;
     return applyFinalLevel(a, rate, trim, levels);
 }
-Levels applyFinalLevel(Audio &a, double rate, double trim, const Levels &before) {
+Levels applyFinalLevel(Audio &a, double rate, double trim, const Levels &before,
+                       const std::function<void(const Audio &)> &samplesReady) {
     if (trim != 0.) scale(a, amp(trim));
     bool faded = false;
     for (auto &s : a)
@@ -698,6 +764,7 @@ Levels applyFinalLevel(Audio &a, double rate, double trim, const Levels &before)
                     s[s.size() - 1 - i] *= g;
             }
         }
+    if (samplesReady) samplesReady(a);
     return faded || trim != 0. ? measure(a, rate) : before;
 }
 } // namespace qianzou

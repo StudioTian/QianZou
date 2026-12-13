@@ -23,6 +23,8 @@ Workbench::Workbench(Style &s, Settings prefs)
       overflow("More", Tool::more, s), play("Play or stop original", Tool::play, s),
       table(s, opened.result, settings.columns, settings.maxBoost), inspector(s, player), overlay(s) {
     addAndMakeVisible(surface);
+    player.useTimeline();
+    inspector.loopChanged = [this](bool on) { loopPreview = on; player.setLoop(on); };
     addChildComponent(overlay);
     for (juce::Component *c : std::initializer_list<juce::Component *>{
              &picker,    &libraryButton, &analyze,        &duiQiButton,    &presets,    &fx,
@@ -42,7 +44,7 @@ Workbench::Workbench(Style &s, Settings prefs)
     after.onClick = [this] {
         if (auto *t = track(selectedName)) {
             wantAfter = true;
-            prepareListen(*t, opened.result, true, wantYinLiangPiPei, false, false);
+            prepareListen(*t, opened.result, true, wantYinLiangPiPei, loopPreview, false);
             refresh();
         }
     };
@@ -202,6 +204,7 @@ Workbench::~Workbench() {
     chooser.reset();
     if (job) job->cancel();
     if (planning.valid()) planning.wait();
+    if (audition.valid()) audition.wait();
     if (scan.valid()) scan.wait();
     if (opening.valid()) opening.wait();
     job.reset();
@@ -290,6 +293,7 @@ void Workbench::open(const File &source) {
             break;
         }
     selectTrack({});
+    inspector.clearStretches();
     warningsWindow.reset();
     hideInactive = false;
     analysed = false;
@@ -314,6 +318,7 @@ void Workbench::startAnalysis() {
     if (overlay.cancel.isShowing()) overlay.cancel.grabKeyboardFocus();
 }
 void Workbench::timerCallback() {
+    player.serviceTimeline();
     pollProcessing();
     if (ready(scan)) {
         library = scan.get();
@@ -400,24 +405,31 @@ void Workbench::selectTrack(const String &name) {
     bool changed = name != selectedName;
     if (changed) {
         ++auditionRevision;
+        previewSectionReady = false;
+        auditionDue = t && analysed ? juce::Time::getMillisecondCounterHiRes() + 300. : 0.;
         pendingAudition = {};
-        wantAfter = false;
         listenOnReady = false;
         bool resume = player.playing();
         auto pos = player.position();
+        if (const auto *old = track(selectedName)) pos += double(old->plan["timelineStart"]);
         selectedName = name;
         xiaoGuoQiChuanJieNotice.clear();
         auto r = player.select(t ? opened.session.trackRoot.getChildFile(t->sourceName()) : File{},
                                t ? seconds(t->data) : 0.);
+        inspector.select(t);
+        if (t) inspector.restoreStretch(std::max(0., double(t->data["firstNote"]) - .1));
         if (r.failed())
             message = r.getErrorMessage();
         else if (resume && t) {
-            player.seek(pos);
+            player.seek(pos - double(t->plan["timelineStart"]));
             auto played = player.toggle();
             if (played.failed()) message = played.getErrorMessage();
         }
     }
-    inspector.select(t);
+    if (!changed) inspector.select(t);
+    inspector.setParts(sessionMarkers(opened.result.music, opened.result.mix), t ? double(t->plan["timelineStart"]) : 0.);
+    if (changed && t && wantAfter && analysed)
+        prepareListen(*t, opened.result, true, wantYinLiangPiPei, loopPreview, false);
     play.setEnabled(t && !busy() && player.duration() > 0);
     before.setEnabled(play.isEnabled());
     repaint(statusBox);
@@ -425,6 +437,9 @@ void Workbench::selectTrack(const String &name) {
 void Workbench::playOriginal() {
     if (!play.isEnabled()) return;
     auto r = player.toggle();
+    if (r.wasOk() && player.playing() && analysed)
+        if (auto *t = track(selectedName))
+            prepareListen(*t, opened.result, wantAfter, wantYinLiangPiPei, loopPreview, false);
     if (r.failed()) message = r.getErrorMessage();
     play.setToggleState(player.playing(), juce::dontSendNotification);
     repaint(statusBox);
@@ -500,6 +515,7 @@ void Workbench::refresh() {
     after.setEnabled(before.isEnabled());
     yinLiangPiPei.setEnabled(before.isEnabled());
     after.setToggleState(wantAfter, juce::dontSendNotification);
+    after.setButtonText(wantAfter && audition.valid() && !previewSectionReady ? "B…"_js : String("AFTER"));
     before.setToggleState(!wantAfter, juce::dontSendNotification);
     yinLiangPiPei.setToggleState(wantYinLiangPiPei, juce::dontSendNotification);
     auto music = opened.result.music;

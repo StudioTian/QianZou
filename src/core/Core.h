@@ -17,7 +17,7 @@ using Cancel = std::function<bool()>;
 inline String operator""_js(const char *text, std::size_t) { return String(juce::CharPointer_UTF8(text)); }
 // Early builds persisted UTF-8 bytes as individual characters in type names and warning keys.
 inline String legacyLabel(const String &label) { return String(juce::CharPointer_ASCII(label.toRawUTF8())); }
-inline constexpr int ANALYSIS_VERSION = 7;
+inline constexpr int ANALYSIS_VERSION = 8;
 inline constexpr double silenceDb = -160.0;
 inline double powerDb(double p) { return p > 1.0e-16 ? 10.0 * std::log10(p) : silenceDb; }
 inline var object() { return new juce::DynamicObject(); }

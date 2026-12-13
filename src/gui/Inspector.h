@@ -67,6 +67,10 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
         addAndMakeVisible(process);
         addAndMakeVisible(info);
         addAndMakeVisible(monitor);
+        addAndMakeVisible(loop);
+        loop.setClickingTogglesState(true);
+        loop.onClick = [this] { if (loopChanged) loopChanged(loop.getToggleState()); };
+        setWantsKeyboardFocus(true);
         addChildComponent(metricsView);
         metricsView.setScrollBarsShown(true, false);
         metricsView.setViewedComponent(&metrics, false);
@@ -98,6 +102,23 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
         setInfo(false);
     }
     std::function<void(String,String,var)> edit;
+    std::function<void(bool)> loopChanged;
+    void setLoop(bool on) { loop.setToggleState(on, juce::dontSendNotification); }
+    void clearStretches() { stretches.clear(); }
+    Rectangle<int> waveArea() const { return waveBox.reduced(9, 2).withTrimmedTop(17).withTrimmedBottom(14); }
+    void setParts(const var &markers, double origin) {
+        parts.clear();
+        for (int i = 0; i < markers.size(); ++i) {
+            double at = double(markers[i]["at"]) - origin;
+            if (at > 0 && at < player.duration()) parts.push_back(at);
+        }
+        std::sort(parts.begin(), parts.end());
+    }
+    void restoreStretch(double fallback) {
+        if (!current) return;
+        auto span = stretches[current->name];
+        setStretch(span, span.selected() ? span.start : fallback);
+    }
     std::function<void(bool)> dengHuaQiWindow;
     std::function<void()> quChuJingYinWindow, duiQiWindow,tiaoPingQiWindow,xiaoGuoQiChuanJieWindow;
     void setInfo(bool show) {
@@ -151,6 +172,8 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
         graph = area.removeFromTop(area.getHeight() * 65 / 100);
         area.removeFromTop(6);
         waveBox = area;
+        loop.setBounds(waveBox.getX() + 84, waveBox.getY() + 1, 54, 18);
+        loop.setEnabled(current.has_value());
         auto controls = left.reduced(8);
         auto tabs = controls.removeFromTop(26);
         process.setBounds(tabs.removeFromLeft(86));
@@ -166,7 +189,10 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
         auto top=controls.removeFromTop(controls.getHeight()/3);
         if(cards[10]->isVisible()) cards[10]->setBounds(top.removeFromRight(top.getWidth()/4).reduced(2));
         row(top, 0, 3);
-        cards[3]->setBounds(controls.removeFromLeft(controls.getWidth() / 2).reduced(2)); // Gate
+        bool sidechain = current && value(current->plan["zaoYinMen"]).hasProperty("scRange");
+        int gateWidth = sidechain ? std::max(controls.getWidth() / 2, std::min(440, controls.getWidth() * 3 / 5))
+                                  : controls.getWidth() / 2;
+        cards[3]->setBounds(controls.removeFromLeft(gateWidth).reduced(2));
         auto small=controls.removeFromLeft(controls.getWidth()/3);
         // Strip and Leveler each have a header and one selector. FX needs the remaining height for its dials.
         const int presetRow = std::min(4 + 8 + 22 + 21, small.getHeight() / 3);
@@ -198,12 +224,53 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
     void mouseDown(const juce::MouseEvent &e) override {
         auto a = waveArea();
         if (current && a.contains(e.getPosition())) {
-            player.seek(seekFraction(e.x - a.getX(), a.getWidth()) * player.duration());
-            repaint(waveBox);
+            dragAnchor = waveTime(e.x);
+            grabKeyboardFocus();
         }
     }
+    void mouseDrag(const juce::MouseEvent &e) override {
+        if (!current || !dragAnchor || !e.mouseWasDraggedSinceMouseDown()) return;
+        stretches[current->name] = AuditionStretch::drag(*dragAnchor, waveTime(e.x));
+        repaint(waveBox);
+    }
+    void mouseUp(const juce::MouseEvent &e) override {
+        if (!current || !dragAnchor) return;
+        double at = waveTime(e.x);
+        auto span = stretches[current->name];
+        if (e.mouseWasDraggedSinceMouseDown()) {
+            span = AuditionStretch::drag(*dragAnchor, at);
+            if (span.selected()) at = span.start;
+        } else if (span.selected() && (at < span.start || at >= span.end)) {
+            span.click(at, player.duration(), parts);
+            at = span.start;
+        }
+        setStretch(span, at);
+        dragAnchor.reset();
+    }
     void mouseDoubleClick(const juce::MouseEvent& e) override{
+        if (current && waveArea().contains(e.getPosition())) {
+            dragAnchor.reset();
+            setStretch({0, player.duration()}, 0);
+        }
         if(info.getToggleState()&&levelTag.contains(e.getPosition())&&tiaoPingQiWindow)tiaoPingQiWindow();
+    }
+    bool keyPressed(const juce::KeyPress &k) override {
+        if (!current || !hasKeyboardFocus(false)) return false;
+        if (k.getModifiers().isCommandDown() && k.getKeyCode() == 'A') {
+            setStretch({0, player.duration()}, 0);
+            return true;
+        }
+        if (k == juce::KeyPress::escapeKey) {
+            setStretch({}, player.position());
+            return true;
+        }
+        if (k.getKeyCode() == juce::KeyPress::leftKey || k.getKeyCode() == juce::KeyPress::rightKey) {
+            double from = player.position(), at = std::clamp(from + (k.getKeyCode() == juce::KeyPress::leftKey ? -1. : 1.), 0., player.duration());
+            auto span = k.getModifiers().isShiftDown() ? AuditionStretch::drag(from, at) : AuditionStretch{};
+            setStretch(span, span.selected() ? span.start : at);
+            return true;
+        }
+        return false;
     }
     String getTooltip() override {
         if (!current) return {};
@@ -226,6 +293,20 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
     AnalysisGrid metrics;
     juce::Viewport metricsView;
     juce::TextButton process{"PROCESS"}, info{"INFO"};
+    juce::TextButton loop{"LOOP"};
+    std::map<String, AuditionStretch> stretches;
+    std::vector<double> parts;
+    std::optional<double> dragAnchor;
+    double waveTime(int x) const {
+        auto a = waveArea();
+        return seekFraction(x - a.getX(), a.getWidth() - 1) * player.duration();
+    }
+    void setStretch(AuditionStretch span, double at) {
+        stretches[current->name] = span;
+        player.setRange(span.start, span.selected() ? span.end : player.duration());
+        player.seek(at);
+        repaint(waveBox);
+    }
     juce::OwnedArray<ProcessCard> cards;
     juce::Slider monitor;
     std::optional<Track> current;
@@ -244,7 +325,6 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
     Rectangle<int> spectrumArea() const {
         return graph.withTrimmedTop(21).withTrimmedBottom(16).withTrimmedLeft(29).withTrimmedRight(9);
     }
-    Rectangle<int> waveArea() const { return waveBox.reduced(9, 2).withTrimmedTop(17).withTrimmedBottom(14); }
     void updatePaths() {
         average.clear();
         maximum.clear();
@@ -328,6 +408,19 @@ class Inspector final : public juce::Component, public juce::TooltipClient {
         g.setColour(style.accent.withAlpha(.85f));
         g.strokePath(wave, juce::PathStrokeType(1));
         if (current && player.duration() > 0) {
+            auto pixel = [&](double at) { return a.getX() + juce::roundToInt(at / player.duration() * (a.getWidth()-1)); };
+            g.setColour(style.muted);
+            for (double part : parts) g.drawVerticalLine(pixel(part), a.getY(), a.getBottom());
+            auto span = stretches[current->name];
+            if (span.selected()) {
+                auto box = Rectangle<int>::leftTopRightBottom(pixel(span.start), a.getY(), pixel(span.end), a.getBottom());
+                g.setColour(style.accent.withAlpha(.20f));
+                g.fillRect(box);
+                g.setColour(style.accent);
+                g.drawRect(box);
+                caption(g, String(span.start, 2) + " – "_js + String(span.end, 2) + " s",
+                        a.withY(a.getBottom()).withHeight(14), style.ink, 10, false, Justification::centred);
+            }
             int x = a.getX() + juce::roundToInt((float)(std::clamp(player.position() / player.duration(), 0., 1.) *
                                                         (a.getWidth() - 1)));
             g.setColour(style.ink);

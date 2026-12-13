@@ -129,7 +129,7 @@ void insertCopies(Review &r, const var &state) {
                                     String((int)other.removed) + juce::JSON::toString(other.plan, true);
             put(c.plan, "groupHash",
                 juce::SHA256(dependencies.toRawUTF8(), dependencies.getNumBytesAsUTF8()).toHexString());
-            for (auto key : {"duiQi", "quLouYin", "joinTrack", "joinPlan", "joinGain", "joinHash"}) {
+            for (auto key : {"duiQi", "quLouYin", "timelineStart", "joinTrack", "joinPlan", "joinGain", "joinHash", "scGuide", "scGroupHits"}) {
                 if (primary.plan.hasProperty(key))
                     put(c.plan, key, String(key)=="quLouYin" ? primary.plan[key].clone() : primary.plan[key]);
                 else

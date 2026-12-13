@@ -1362,7 +1362,9 @@ void HunYinQiPanel::layout(Rectangle<int> a) {
         int w=lower.getWidth()/std::max(1,visibleCards);
         for(auto* c:cards)if(c->isVisible())c->setBounds(lower.removeFromLeft(w).reduced(2));
     }else{
-    int zaoYinMenWidth = std::min(lower.getWidth() / 3, 350);
+    auto *selected = track(desk.primary);
+    bool sidechain = selected && value(selected->plan["zaoYinMen"]).hasProperty("scRange");
+    int zaoYinMenWidth = std::min(lower.getWidth() / 3, sidechain ? 440 : 350);
     int cw = (lower.getWidth() - zaoYinMenWidth) / std::max(1,visibleCards-1);
     for (auto *c : cards)
         if(c->isVisible())c->setBounds(lower.removeFromLeft(c->getName() == "zaoYinMen" ? zaoYinMenWidth : cw).reduced(2));

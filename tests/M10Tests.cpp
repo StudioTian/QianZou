@@ -2,11 +2,45 @@
 #include "core/XiaoGuoQiChuanJie.h"
 #include "core/HunYinQi.h"
 #include "gui/OriginalPlayer.h"
+#include "gui/ReviewModel.h"
 #include "../tools/DrumFixture.h"
 #include <iostream>
 #include <numbers>
+#include <numeric>
 
 using namespace qianzou;
+namespace qianzou {
+struct AuditionPlaybackTest {
+    static void run(const std::function<void(bool, String)> &check) {
+        OriginalPlayer player;
+        player.useTimeline();
+        player.select({}, 1.);
+        player.setRange(.02, .06);
+        player.seek(.02);
+        player.prepareToPlay(64, 1000.);
+        player.timelineRunning = true;
+        juce::AudioBuffer<float> output(2, 64);
+        auto block = [&](int count) { player.getNextAudioBlock({&output, 0, count}); };
+        auto audio = std::make_shared<Audition>();
+        audio->rate = 1000.;
+        audio->after = {{std::vector<double>(100, .5)}};
+        player.install(audio, true, false, true);
+        block(55);
+        check(player.playing() && std::abs(player.position() - .035) < .00001,
+              "loop wraps within an audio callback");
+        auto edited = std::make_shared<Audition>(*audio);
+        edited->after.front().assign(100, -.5);
+        player.install(edited, true, false, false);
+        block(15);
+        check(player.playing() && std::abs(player.position() - .05) < .00001 &&
+                  output.getSample(0, 0) > 0 && output.getSample(0, 14) < -.45,
+              "AFTER replacement crossfades while the cursor advances");
+        block(32);
+        check(!player.playing() && player.position() == .02 && output.getSample(0, 10) == 0.,
+              "non-looping stretch stops at its end and returns to anchor");
+    }
+};
+}
 size_t peakLiveSampleBuffers(size_t frames, const std::function<void()> &);
 int m10Tests(const File &root) {
     int n = 0;
@@ -16,6 +50,7 @@ int m10Tests(const File &root) {
             throw std::runtime_error(("M10: " + what).toStdString());
     };
     Settings prefs = Settings::load(root.getChildFile("M10 profile"));
+    AuditionPlaybackTest::run(check);
     fixture::CloseDrums drum(prefs, root.getChildFile("Close drums"));
     auto r = review(drum.session, drum.analysis, {}, drum.state);
     auto kick = r.tracks.front();
@@ -23,6 +58,68 @@ int m10Tests(const File &root) {
     check(kick.name == "Kick.wav" && (bool)bleed["enabled"] && bleed["references"].size() == 1,
           "repeatable drum bleed proposed");
     auto inactive = review(drum.session, drum.analysis, {}, object());
+    {
+        auto t = inactive.tracks.front();
+        check(double(drum.analysis["Snare.wav"]["firstNote"]) > .15 && double(drum.analysis["Snare.wav"]["firstNote"]) <= .25,
+              "audition onset locates the first snare after leading silence");
+        check(t.plan["scGuide"]["name"].toString() == "Snare.wav" && bool(value(t.plan["zaoYinMen"])["sc"]),
+              "kick SC measured independently of session bleed reduction");
+        t.plan = t.plan.clone();
+        auto gate = value(t.plan["zaoYinMen"]);
+        check(double(gate["range"]) == 0., "sidechain-only bleed proposes zero normal range");
+        put(gate, "enabled", true);
+        put(gate, "range", 0.);
+        put(gate, "release", 40.);
+        put(gate, "scRange", 18.);
+        auto sc = prepareAudio(drum.session, t, drum.rate, prefs).audio;
+        put(gate, "enabled", false);
+        auto bypass = prepareAudio(drum.session, t, drum.rate, prefs).audio;
+        auto energy = [&](const Audio &a, double time) {
+            auto at = size_t(time * drum.rate);
+            return std::inner_product(a[0].begin()+at, a[0].begin()+at+480, a[0].begin()+at, 0.);
+        };
+        check(energy(sc,.26) < energy(bypass,.26)*.45 && energy(sc,.01) > energy(bypass,.01)*.95,
+              "zero normal range ducks the other drum while preserving the kick");
+        put(gate, "enabled", true);
+        put(gate, "sc", false);
+        check(prepareAudio(drum.session, t, drum.rate, prefs).audio == bypass, "SC independent bypass");
+        Audio both = drum.snare;
+        for (size_t i = 0; i < both[0].size(); ++i) both[0][i] += .2 * drum.kick[0][i];
+        auto nearSnare = both;
+        applyDrumSidechain(nearSnare, drum.kick, drum.rate, .2, -65., 18., true, 50.);
+        check(energy(nearSnare, .015) < .12 * energy(both, .015) &&
+                  energy(nearSnare, .27) > .95 * energy(both, .27),
+              "snare SC ducks kick pickup and leaves isolated snare hits open");
+        auto span = ui::AuditionStretch::drag(1.5, 1.);
+        check(span.start == 1 && span.end == 1.5 && !ui::AuditionStretch::drag(1.,1.02).selected(),
+              "backward stretch and short-drag removal");
+        span.click(.25, 2., {.1,.5,1.});
+        check(span.start == .1 && span.end == .5, "outside click selects the part line to line");
+        auto at = preview(drum.session, inactive, inactive.tracks.front(), prefs, .1, drum.rate, 1.2);
+        auto full = preview(drum.session, inactive, inactive.tracks.front(), prefs, .1, drum.rate, 1.2, true);
+        check(at.start == 1.2 && at.after.front().size() == 4800 && full.start == 0. &&
+                  std::equal(at.after.front().begin(), at.after.front().end(), full.after.front().begin()+57600),
+              "requested listening position matches the seekable AFTER buffer");
+        Audition first;
+        AuditionStream stream{[] { return 1.2; }, [&](Audition part) { first = std::move(part); }};
+        auto remainder = preview(drum.session, inactive, inactive.tracks.front(), prefs, .1, drum.rate,
+                                 0., true, {}, &stream);
+        check(first.start == at.start && first.after == at.after && remainder.after == full.after,
+              "first published audio follows the live cursor and matches the complete render");
+        RenderOptions o;
+        o.onlyChanged = false;
+        o.destination = root.getChildFile("SC jobs");
+        auto hashes = [&] {
+            auto folder = renderSession(drum.session, inactive, prefs, o).folder;
+            StringArray result;
+            for (const auto &mic : inactive.tracks)
+                result.add(juce::SHA256(folder.getChildFile("Audio/" + mic.output + ".wav")).toHexString());
+            return result;
+        };
+        auto parallel = hashes();
+        o.forceSerial = true;
+        check(hashes() == parallel, "SC-dependent drum renders match forced serial byte for byte");
+    }
     check(!enabled(inactive.tracks.front().plan["quLouYin"]) && !enabled(r.tracks.back().plan["quLouYin"]),
           "session opt-in and clean mic");
     auto x = drum.kick;
