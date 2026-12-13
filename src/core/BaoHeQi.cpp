@@ -1,6 +1,8 @@
 #include "XiaoGuoQiChuanJie.h"
 #include "XiaoGuoQiChuanJieFilters.h"
+#include "HunYinQiDsp.h"
 #include <numbers>
+#include <span>
 #include <numeric>
 #if JUCE_MAC
 #include <Accelerate/Accelerate.h>
@@ -50,7 +52,7 @@ void convolve(const double *input, const std::vector<double> &kernel, int stride
     }
 #endif
 }
-void colour(Audio &audio, double rate, const var &v, int os) {
+void colour(std::span<std::vector<double>> audio, double rate, const var &v, int os) {
     double mix = setting(v, "mix", 100, 0, 100) * .01;
     if (mix == 0.)
         return;
@@ -179,22 +181,24 @@ var applyMacros(const var &source) {
     return chain;
 }
 } // namespace
-void applyBaoHeQi(Audio &a, double rate, const var &slot) {
+void applyBaoHeQi(Audio &a, double rate, const var &slot, const Cancel &cancel) {
     int os = slot["os"];
     if (os != 2 && os != 4)
         os = 1;
-    if (slot["bank"].toString() != "B") {
-        colour(a, rate, slot["A"], os);
-        return;
-    }
-    auto &bank = slot["B"];
-    if (setting(bank, "mix", 100, 0, 100) == 0.) return;
-    auto lf = [&] {
-        auto first = a;
-        colour(first, rate, slot["A"], os);
-        return measure(first, rate, false);
-    }();
-    colour(a, rate, bank, os);
+    bool compare = slot["bank"].toString() == "B";
+    auto &bank = slot[compare ? "B" : "A"];
+    if (a.empty() || setting(bank, "mix", 100, 0, 100) == 0.) return;
+    Audio first;
+    if (compare) first = a;
+    // Each bank and channel has independent FIR and tone history.
+    MixerDspJobs::forLanes(a.size() + first.size(), [&](size_t i) {
+        if (cancel && cancel()) throw std::runtime_error("Cancelled");
+        if (i < a.size()) colour({&a[i], 1}, rate, bank, os);
+        else colour({&first[i - a.size()], 1}, rate, slot["A"], os);
+    });
+    if (!compare) return;
+    auto lf = measure(first, rate, false);
+    first.clear();
     auto ls = measure(a, rate, false);
     bool integrated = lf.integrated > -100 && ls.integrated > -100;
     double trim = integrated ? lf.integrated - ls.integrated : lf.rms - ls.rms;
@@ -228,7 +232,7 @@ XiaoGuoQiChuanJieResult processBuiltinRack(Audio &audio, double rate, const var 
         QiangDiaoHistory slotBands;
         qiangDiao(audio, rate, chain, i, false, slotBands);
         if (slot["builtin"].toString() == "baoHeQi")
-            applyBaoHeQi(audio, rate, slot);
+            applyBaoHeQi(audio, rate, slot, cancel);
         else {
             auto single = xiaoGuoQiChuanJieDefaults();
             put(single, "name", slot["name"]);

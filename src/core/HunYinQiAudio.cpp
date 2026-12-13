@@ -2,6 +2,7 @@
 #include "TiaoPingQi.h"
 #include "HunYinQi.h"
 #include "HunYinQiReaders.h"
+#include "HunYinQiDsp.h"
 #include "XiaoGuoQiChuanJie.h"
 #include <numeric>
 #include <bit>
@@ -1024,7 +1025,8 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     trimCache(dir, cap);
     const auto evictionStep = std::max<int64_t>(16ll << 20, cap / 16);
     std::atomic<int64_t> written{0};
-    std::mutex scheduler, publisher;
+    MixerDspJobs scheduler;
+    std::mutex publisher;
     std::atomic<bool> failed{false};
     auto last = std::chrono::steady_clock::now();
     StringArray notices;
@@ -1144,8 +1146,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     };
     const auto limit = std::min<uint64_t>(groupBudget, freeMemory() / 2);
     uint64_t inUse = 0;
-    std::condition_variable released;
-    int workers = std::min<int>(std::clamp(cpus - 1, 1, 4), int(groups.size()));
+    int workers = groups.empty() ? 0 : std::clamp(cpus - 1, 1, 4);
     juce::ThreadPool pool(juce::ThreadPoolOptions{}.withThreadName("Mixer DSP")
                               .withNumberOfThreads(std::max(1, workers))
                               .withDesiredThreadPriority(juce::Thread::Priority::low));
@@ -1155,12 +1156,17 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     for (int i = 0; i < workers; ++i)
         jobs.add([&] {
             lowerPriority();
+            juce::ScopedValueSetter bind(MixerDspJobs::current, workers > 1 ? &scheduler : nullptr);
             try {
                 for (;;) {
                     checkCancel(cancel);
                     Group *chosen = nullptr;
                     {
-                        std::unique_lock lock(scheduler);
+                        std::unique_lock lock(scheduler.mutex);
+                        {
+                            juce::ScopedNoDenormals noDenormals;
+                            if (scheduler.help(lock)) continue;
+                        }
                         if (failed) return;
                         auto fits = [&](const Group &g) {
                             return !g.claimed && (!inUse || inUse + g.work <= limit);
@@ -1182,9 +1188,9 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                                     break;
                                 }
                         if (!chosen) {
-                            if (std::all_of(groups.begin(), groups.end(), [](auto &g) { return g.claimed; }))
+                            if (!inUse && std::all_of(groups.begin(), groups.end(), [](auto &g) { return g.claimed; }))
                                 return;
-                            released.wait(lock);
+                            scheduler.released.wait(lock);
                             continue;
                         }
                         chosen->claimed = true;
@@ -1193,17 +1199,17 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                     }
                     process(*chosen);
                     {
-                        std::lock_guard lock(scheduler);
+                        std::lock_guard lock(scheduler.mutex);
                         inUse -= chosen->work;
                     }
-                    released.notify_all();
+                    scheduler.released.notify_all();
                 }
             } catch (...) {
                 {
-                    std::lock_guard lock(scheduler);
+                    std::lock_guard lock(scheduler.mutex);
                     failed = true;
                 }
-                released.notify_all();
+                scheduler.released.notify_all();
                 throw;
             }
         });

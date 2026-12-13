@@ -41,6 +41,20 @@ double threadMs() {
 #endif
 }
 
+double processSeconds() {
+#if JUCE_WINDOWS
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+        throw std::runtime_error("Cannot measure process CPU time");
+    auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+    return double(ticks(kernel) + ticks(user)) * 1.e-7;
+#else
+    timespec t{};
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t)) throw std::runtime_error("Cannot measure process CPU time");
+    return t.tv_sec + t.tv_nsec * 1.e-9;
+#endif
+}
+
 volatile std::sig_atomic_t interrupted = 0;
 void onSignal(int) { interrupted = 1; }
 void checkSignal() { require(!interrupted, "Interrupted"); }
@@ -443,6 +457,7 @@ class MixerStress final : private juce::Timer {
             owner->setSize(1280, 800);
             owner->rebuild(fixture.session.tracks[0]);
         }
+        processStart = processSeconds();
         start = lastTick = lastProgress = lastReport = now();
         lastCpu = threadMs();
         auto context = owner
@@ -598,6 +613,7 @@ class MixerStress final : private juce::Timer {
         observe(closeMs, threadMs() - cpu, "close");
         return error;
     }
+    double processStart = 0, preparationCpuPercent = 0;
     double first = 0, firstAfter = 0, full = 0, stall = 0, openMs = 0, closeMs = 0,
            renderSeconds = 0, preparationTickMs = 0, publicationMs = 0;
     const char *stallStage = "open";
@@ -807,6 +823,7 @@ class MixerStress final : private juce::Timer {
             if (panel->filling() || panel->published != panel->generation || !first) return;
             if (!full) {
                 full = (now() - start) * .001;
+                preparationCpuPercent = 100. * (processSeconds() - processStart) / full;
                 std::cout << (rough ? "cuHun" : "Mixer") << " prepared " << panel->desk.channels.size()
                           << " routes in " << full << " s" << std::endl;
             }
@@ -949,7 +966,7 @@ int runSession(const File &root, int tracks, int seconds, StressTiming timing) {
         auto failure = test.finish();
         resources.sampleDisk();
         std::cout << path << " first_audio_s=" << test.first << " first_after_s=" << test.firstAfter
-                  << " full_after_s=" << test.full
+                  << " full_after_s=" << test.full << " preparation_cpu_percent=" << test.preparationCpuPercent
                   << " track_seconds_per_wall_second=" << (test.full ? tracks * double(seconds) / test.full : 0.)
                   << " source_bytes=" << sourceBytes << " peak_cache_temp_bytes=" << resources.peakCache.load()
                   << " rendered_s=" << test.renderSeconds << " max_message_ms=" << test.stall

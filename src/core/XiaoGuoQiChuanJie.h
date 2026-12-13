@@ -39,7 +39,7 @@ struct XiaoGuoQiChuanJieResult {
 XiaoGuoQiChuanJieResult processXiaoGuoQiChuanJie(Audio &, double rate, const var &chain, const Cancel &cancel = {});
 var baoHeQiSlot();
 bool hasBaoHeQi(const var& chain);
-void applyBaoHeQi(Audio&, double rate, const var& slot);
+void applyBaoHeQi(Audio&, double rate, const var& slot, const Cancel & = {});
 XiaoGuoQiChuanJieResult processBuiltinRack(Audio&, double rate, const var& chain, const Cancel&);
 struct BaoHeTianMiDianReading {
     std::vector<double> drive, distortion, crestLoss, response;

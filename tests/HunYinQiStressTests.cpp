@@ -6,12 +6,16 @@
 #include "gui/HunYinQiPanel.h"
 #include "../tools/SnapshotSession.h"
 #include "../tools/StressTiming.h"
+#include <cstdlib>
 #include <iostream>
+#include <new>
 #include <sstream>
 #if JUCE_MAC || JUCE_LINUX
 #include <sys/mman.h>
 #endif
-#if !JUCE_WINDOWS
+#if JUCE_WINDOWS
+#include <malloc.h>
+#else
 #include <sys/resource.h>
 #endif
 
@@ -23,27 +27,48 @@ struct SampleBuffers {
     size_t count = 0, peak = 0;
 };
 thread_local SampleBuffers *sampleBuffers = nullptr;
-void *testAllocate(std::size_t size) {
-    if (callbackAllocations) ++*callbackAllocations;
-    if (auto *p = std::malloc(std::max<size_t>(1, size))) {
-        // MSVC adds alignment padding to large allocations on x86 and x64.
-        if (sampleBuffers && size >= sampleBuffers->bytes && size <= sampleBuffers->bytes + 64) {
-            auto &b = *sampleBuffers;
-            if (b.count == b.live.size()) { std::free(p); throw std::bad_alloc{}; }
-            b.live[b.count++] = p;
-            b.peak = std::max(b.count, b.peak);
-        }
-        return p;
-    }
-    throw std::bad_alloc{};
-}
-void testFree(void *p) noexcept {
+void testFree(void *p, [[maybe_unused]] bool aligned = false) noexcept {
     if (auto *b = sampleBuffers) {
         auto end = b->live.begin() + b->count;
         auto it = std::find(b->live.begin(), end, p);
         if (it != end) *it = b->live[--b->count];
     }
+#if JUCE_WINDOWS
+    if (aligned) {
+        _aligned_free(p);
+        return;
+    }
+#endif
     std::free(p);
+}
+void *testAllocate(std::size_t size, std::size_t alignment = 0) noexcept {
+    if (callbackAllocations) ++*callbackAllocations;
+    auto bytes = std::max<size_t>(1, size);
+    void *p = nullptr;
+    if (alignment == 0) {
+        p = std::malloc(bytes);
+    } else {
+#if JUCE_WINDOWS
+        p = _aligned_malloc(bytes, alignment);
+#else
+        if (posix_memalign(&p, std::max(alignment, sizeof(void *)), bytes) != 0) return nullptr;
+#endif
+    }
+    // MSVC adds alignment padding to large allocations on x86 and x64.
+    if (p && sampleBuffers && size >= sampleBuffers->bytes && size - sampleBuffers->bytes <= 64) {
+        auto &b = *sampleBuffers;
+        if (b.count == b.live.size()) {
+            testFree(p, alignment != 0);
+            return nullptr;
+        }
+        b.live[b.count++] = p;
+        b.peak = std::max(b.count, b.peak);
+    }
+    return p;
+}
+void *requireAllocation(void *p) {
+    if (!p) throw std::bad_alloc{};
+    return p;
 }
 }
 size_t peakLiveSampleBuffers(size_t frames, const std::function<void()> &run) {
@@ -52,12 +77,35 @@ size_t peakLiveSampleBuffers(size_t frames, const std::function<void()> &run) {
     run();
     return buffers.peak;
 }
-void *operator new(std::size_t size) { return testAllocate(size); }
-void *operator new[](std::size_t size) { return testAllocate(size); }
+void *operator new(std::size_t size) { return requireAllocation(testAllocate(size)); }
+void *operator new[](std::size_t size) { return requireAllocation(testAllocate(size)); }
+void *operator new(std::size_t size, const std::nothrow_t &) noexcept { return testAllocate(size); }
+void *operator new[](std::size_t size, const std::nothrow_t &) noexcept { return testAllocate(size); }
 void operator delete(void *p) noexcept { testFree(p); }
 void operator delete[](void *p) noexcept { testFree(p); }
 void operator delete(void *p, std::size_t) noexcept { testFree(p); }
 void operator delete[](void *p, std::size_t) noexcept { testFree(p); }
+void operator delete(void *p, const std::nothrow_t &) noexcept { testFree(p); }
+void operator delete[](void *p, const std::nothrow_t &) noexcept { testFree(p); }
+
+void *operator new(std::size_t size, std::align_val_t alignment) {
+    return requireAllocation(testAllocate(size, size_t(alignment)));
+}
+void *operator new[](std::size_t size, std::align_val_t alignment) {
+    return requireAllocation(testAllocate(size, size_t(alignment)));
+}
+void *operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t &) noexcept {
+    return testAllocate(size, size_t(alignment));
+}
+void *operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t &) noexcept {
+    return testAllocate(size, size_t(alignment));
+}
+void operator delete(void *p, std::align_val_t) noexcept { testFree(p, true); }
+void operator delete[](void *p, std::align_val_t) noexcept { testFree(p, true); }
+void operator delete(void *p, std::size_t, std::align_val_t) noexcept { testFree(p, true); }
+void operator delete[](void *p, std::size_t, std::align_val_t) noexcept { testFree(p, true); }
+void operator delete(void *p, std::align_val_t, const std::nothrow_t &) noexcept { testFree(p, true); }
+void operator delete[](void *p, std::align_val_t, const std::nothrow_t &) noexcept { testFree(p, true); }
 
 namespace qianzou::ui {
 namespace {
@@ -959,6 +1007,29 @@ int mixerStressChecks(const File &root, String only) {
     run("mixer stack footprint", [] {
         require(sizeof(HunYinQiPanel) < 128 * 1024, "Mixer panel exceeds the test stack budget");
     });
+    run("allocation probe overloads", [] {
+        constexpr size_t bytes = 4096;
+        constexpr std::align_val_t alignment{128};
+        SampleBuffers buffers{bytes};
+        unsigned calls = 0;
+        bool aligned;
+        {
+            juce::ScopedValueSetter trackBuffers(sampleBuffers, &buffers);
+            juce::ScopedValueSetter trackCalls(callbackAllocations, &calls);
+            auto *plain = ::operator new(bytes, std::nothrow);
+            auto *array = ::operator new[](bytes, std::nothrow);
+            auto *overAligned = ::operator new(bytes, alignment);
+            auto *overAlignedArray = ::operator new[](bytes, alignment, std::nothrow);
+            aligned = reinterpret_cast<uintptr_t>(overAligned) % size_t(alignment) == 0 &&
+                      reinterpret_cast<uintptr_t>(overAlignedArray) % size_t(alignment) == 0;
+            ::operator delete(plain);
+            ::operator delete[](array, std::nothrow);
+            ::operator delete(overAligned, alignment);
+            ::operator delete[](overAlignedArray, alignment, std::nothrow);
+        }
+        require(aligned && calls == 4 && buffers.peak == 4 && buffers.count == 0,
+                "nothrow and over-aligned allocations must pair and update both probes");
+    });
     run("channel controls", [&] { SnapshotCapture::channelControls(s, style); });
     run("idle repaint", [&] { SnapshotCapture::idleRepaint(s, style); });
     run("page reader policy", [] {
@@ -1135,6 +1206,39 @@ int mixerStressChecks(const File &root, String only) {
             [&](int) { attempted.wait(); }, false, priority, 3, budget,
             [&](const String &, uint64_t reserved) { ++claims; peak = std::max(peak, reserved); });
         require(claims == 2 && peak == budget, "two individually admissible groups exceeded the shared memory budget");
+    });
+    run("DSP lanes under a single group reservation", [&] {
+        TinySession song(root.getChildFile("shared-dsp-workers"), 2);
+        HunYinQiDesk desk(song.review, {});
+        std::promise<void> both;
+        auto ready = both.get_future().share();
+        std::atomic<int> groups{0};
+        bool helped = false;
+        constexpr uint64_t budget = 8192 * 40;
+        uint64_t highWater = 0;
+        prepareSection(song.session, song.review, desk, song.prefs, 16000, {0, .016}, {}, {}, {},
+            [&](int) {
+                if (++groups != 1) return;
+                auto chain = xiaoGuoQiChuanJieDefaults();
+                auto slot = baoHeQiSlot();
+                put(slot, "bank", "B");
+                put(chain, "enabled", true);
+                put(chain, "plugins", juce::Array<var>{slot});
+                Audio audio(1, std::vector<double>(4096, .1));
+                auto owner = std::this_thread::get_id();
+                int ownerPolls = 0;
+                processBuiltinRack(audio, 16000, chain, [&] {
+                    if (std::this_thread::get_id() != owner) {
+                        if (!helped) { helped = true; both.set_value(); }
+                    } else if (++ownerPolls > 1) {
+                        ready.wait_for(std::chrono::seconds(2));
+                    }
+                    return false;
+                });
+            }, false, {}, 3, budget,
+            [&](const String &, uint64_t reserved) { highWater = std::max(highWater, reserved); });
+        require(groups == 2 && highWater == budget && helped,
+                "a worker waiting for group memory could not run an independent DSP lane");
     });
     run("stress diagnostics", [] {
         std::ostringstream output;
