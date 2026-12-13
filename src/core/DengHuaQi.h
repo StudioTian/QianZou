@@ -22,7 +22,7 @@ double xiaoFengQiCurve(double input, String character);
 struct XiaoFengQiReading {
     double inputPeak = silenceDb, knee = silenceDb, reduction = 0, makeup = 0;
 };
-XiaoFengQiReading applyXiaoFengQi(Audio &, double rate, const var &, double ceiling);
+XiaoFengQiReading applyXiaoFengQi(Audio &, double rate, const var &, double ceiling, const Cancel &cancel = {});
 Audio difference(const Audio &after, const Audio &before);
 void zeroPhaseResponse(Audio &, const std::vector<double> &symmetricResponse);
 std::vector<double> auditionSpectrum(const Audio &);

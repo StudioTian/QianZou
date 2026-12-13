@@ -1,5 +1,6 @@
 #include "core/Processing.h"
 #include "core/RenderMedia.h"
+#include "core/RenderJobs.h"
 #include "core/XiaoGuoQiChuanJie.h"
 #include "../tools/SnapshotSession.h"
 #include <iostream>
@@ -194,10 +195,53 @@ void names() {
     test(r.tracks[0].output.contains("Bass_DI") && !r.tracks[0].output.containsChar('{'),
          "auto and clean resolved");
 }
+void renderJobLimits() {
+    for (auto [threads, budget] : {std::pair{2u, 20u}, std::pair{8u, 5u}}) {
+        const std::vector<uint64_t> bytes{3, 3, 3, 2, 2, 2};
+        std::mutex mutex;
+        std::condition_variable changed;
+        unsigned active = 0, peak = 0, finished = 0;
+        uint64_t inUse = 0, highWater = 0;
+        runRenderJobs(bytes, threads, budget, {}, [&](size_t i, const Cancel &) {
+            std::unique_lock lock(mutex);
+            inUse += bytes[i];
+            highWater = std::max(highWater, inUse);
+            peak = std::max(peak, ++active);
+            changed.notify_all();
+            changed.wait_for(lock, std::chrono::seconds(2), [&] { return peak >= 2; });
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            lock.lock();
+            --active;
+            inUse -= bytes[i];
+        }, [&](size_t) { ++finished; });
+        test(peak == 2 && highWater <= budget && finished == bytes.size(),
+             "jobs overlap within the thread and byte limits");
+    }
+    bool rejected = false;
+    try {
+        runRenderJobs({6}, 4, 5, {}, [](size_t, const Cancel &) {}, [](size_t) {});
+    } catch (const std::runtime_error &) { rejected = true; }
+    test(rejected, "an oversized render unit is refused before dispatch");
+}
+std::map<String, String> renderContents(const File &folder) {
+    std::map<String, String> contents;
+    for (auto &file : folder.findChildFiles(File::findFiles, true)) {
+        auto path = file.getRelativePathFrom(folder);
+        if (file.getFileName() == "report.json" || file.getFileName() == "plan.yaml") {
+            auto data = juce::JSON::parse(file);
+            for (auto &row : *data["outputs"].getArray()) row.getDynamicObject()->removeProperty("mtime");
+            contents[path] = juce::JSON::toString(data);
+        } else
+            contents[path] = juce::SHA256(file).toHexString();
+    }
+    return contents;
+}
 } // namespace
 int processingTests(const File &root) {
     dsp();
     names();
+    renderJobLimits();
     {
         juce::MemoryOutputStream header, metadata;
         uint64_t data = (1ull << 32) + 16, frames = data / 4;
@@ -248,8 +292,29 @@ int processingTests(const File &root) {
     opts.bits = 16;
     auto &s = job.session;
     auto &r = job.result;
-    auto first = renderSession(s, r, settings, opts);
+    std::vector<double> progress;
+    auto first = renderSession(s, r, settings, opts, [&](double p) { progress.push_back(p); });
     test(first.written >= 14, "fixture render");
+    test(progress.size() > 2 && std::is_sorted(progress.begin(), progress.end()) && progress.back() == 1.,
+         "parallel render publishes monotonic progress through completion");
+    {
+        auto expected = renderContents(first.folder);
+        auto serial = opts;
+        serial.forceSerial = true;
+        serial.onlyChanged = false;
+        auto rerun = renderSession(s, r, settings, serial);
+        test(rerun.written == first.written && renderContents(rerun.folder) == expected,
+             "serial and parallel WAVs, projects, assets and reports match apart from file timestamps");
+        auto cancelOpts = opts;
+        cancelOpts.destination = root.getChildFile("Cancelled export");
+        bool stop = false, cancelled = false;
+        try {
+            renderSession(s, r, settings, cancelOpts, [&](double p) { if (p > 0 && p <= .95) stop = true; },
+                          [&] { return stop; });
+        } catch (const std::runtime_error &e) { cancelled = String(e.what()) == "Cancelled"; }
+        test(cancelled && cancelOpts.destination.findChildFiles(File::findFiles, true).isEmpty(),
+             "cancelling after a parallel unit finishes discards every staged WAV and manifest");
+    }
     auto report = juce::JSON::parse(first.folder.getChildFile("Report/report.json"));
     {
         auto options = object(), render = object();

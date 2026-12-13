@@ -5,6 +5,15 @@
 #include <list>
 
 namespace qianzou {
+uint64_t availableDspMemory();
+inline uint64_t singleDspGroupBudget(uint64_t available) {
+    return std::min<uint64_t>(1536ull << 20, available - available / 4);
+}
+inline uint64_t dspGroupBudget(uint64_t ceiling, uint64_t largestGroup = 0) {
+    const auto available = availableDspMemory();
+    return std::max(std::min(ceiling, available / 2), std::min(largestGroup, singleDspGroupBudget(available)));
+}
+
 class MixerDspJobs {
   public:
     std::mutex mutex;

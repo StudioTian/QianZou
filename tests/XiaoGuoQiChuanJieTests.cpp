@@ -279,6 +279,34 @@ int xiaoGuoQiChuanJieTests(const File &root) {
     auto sessionReview = review(session, measurements, {}, sessionState);
     auto primary = sessionReview.tracks.front();
     {
+        auto pair = sessionReview;
+        auto second = primary;
+        second.name = second.sourceGroup = "Second keys.wav";
+        second.output = "02_Keys";
+        auto source = session.trackRoot.getChildFile(second.name);
+        expect(wave.copyFileTo(source), "second independent FX input");
+        second.data = primary.data.clone();
+        put(second.data, "mtime", source.getLastModificationTime().toMilliseconds());
+        second.plan = primary.plan.clone();
+        auto fx = value(second.plan["xiaoGuoQiChuanJie"]);
+        put(fx, "gainIn", -12.);
+        pair.tracks.push_back(second);
+        RenderOptions options;
+        options.destination = root.getChildFile("Independent chains");
+        options.onlyChanged = false;
+        auto run = [&] {
+            auto result = renderSession(session, pair, settings, options);
+            expect(result.written == 2 && result.xiaoGuoQiChuanJieNotices.isEmpty(), "both VST3 chains completed");
+            StringArray hashes;
+            for (auto &t : pair.tracks)
+                hashes.add(juce::SHA256(result.folder.getChildFile("Audio/" + t.output + ".wav")).toHexString());
+            return hashes;
+        };
+        auto parallelHashes = run();
+        options.forceSerial = true;
+        expect(run() == parallelHashes, "isolated VST3 helpers produce the same WAVs in parallel and serial");
+    }
+    {
         auto typed = object(), options = object(), all = object(), config = object(), typeFx = object();
         auto preset = presetData("As recorded");
         expect(storeXiaoGuoQiChuanJie(settings, "Keys rack", chain), "named chain saved");

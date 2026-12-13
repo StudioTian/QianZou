@@ -562,7 +562,7 @@ void applyDengHuaQi(Audio &a, double rate, const var &v, const var &d) {
         timedCut(a, rate, d["plosives"], number(v, "quPenMaiDb", 10, 0, 24), false);
 }
 double xiaoFengQiCurve(double x, String c) { return bend(x, character(c)); }
-XiaoFengQiReading applyXiaoFengQi(Audio &a, double sr, const var &v, double ceiling) {
+XiaoFengQiReading applyXiaoFengQi(Audio &a, double sr, const var &v, double ceiling, const Cancel &cancel) {
     XiaoFengQiReading r;
     if (!v["enabled"] || a.empty() || a.front().empty())
         return r;
@@ -598,6 +598,7 @@ XiaoFengQiReading applyXiaoFengQi(Audio &a, double sr, const var &v, double ceil
         Signal carry;
         // 64 original-rate samples cover both centred interpolation/decimation stages.
         for (size_t pos = 0; pos < s.size(); pos += 65536) {
+            if (cancel && cancel()) throw std::runtime_error("Cancelled");
             size_t end = std::min(s.size(), pos + 65536), right = std::min(s.size(), end + 64);
             Signal block = carry;
             size_t left = carry.size();

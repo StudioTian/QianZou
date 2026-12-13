@@ -26,13 +26,7 @@
 #include <sys/resource.h>
 #endif
 namespace qianzou {
-namespace {
-void require(bool valid, const String &msg) {
-    if (!valid)
-        throw std::runtime_error(msg.toStdString());
-}
-void checkCancel(const Cancel &cancel) { require(!cancel || !cancel(), "Cancelled"); }
-uint64_t freeMemory() {
+uint64_t availableDspMemory() {
 #if JUCE_WINDOWS
     MEMORYSTATUSEX m{};
     m.dwLength = sizeof(m);
@@ -56,9 +50,15 @@ uint64_t freeMemory() {
 #endif
     return uint64_t(juce::SystemStats::getMemorySizeInMegabytes()) << 20;
 }
+namespace {
+void require(bool valid, const String &msg) {
+    if (!valid)
+        throw std::runtime_error(msg.toStdString());
+}
+void checkCancel(const Cancel &cancel) { require(!cancel || !cancel(), "Cancelled"); }
 void budget(uint64_t wanted, const Cancel &cancel) {
     checkCancel(cancel);
-    require(wanted <= std::min<uint64_t>(1536ull << 20, freeMemory() * .75),
+    require(wanted <= singleDspGroupBudget(availableDspMemory()),
             "Insufficient memory to process this microphone group. Shorten the take or split the group.");
 }
 
@@ -1142,7 +1142,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
         std::lock_guard lock(publisher);
         notices.addArray(warnings);
     };
-    const auto limit = std::min<uint64_t>(groupBudget, freeMemory() / 2);
+    const auto limit = dspGroupBudget(groupBudget);
     uint64_t inUse = 0;
     int workers = groups.empty() ? 0 : std::clamp(cpus - 1, 1, 4);
     juce::ThreadPool pool(juce::ThreadPoolOptions{}.withThreadName("Mixer DSP")

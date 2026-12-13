@@ -53,8 +53,9 @@ inline var value(const var &op) { return op["value"]; }
 inline bool enabled(const var &op) { return (bool)op["value"]["enabled"]; }
 void overlayProperties(var &dest, const var &source);
 Audio readAudio(const File &, double &rate);
-Audio resample(const Audio &, double from, double to);
-Audio resampleWindow(const Audio &, double from, double to, int64_t inputStart, int64_t outputStart, size_t frames);
+Audio resample(const Audio &, double from, double to, const Cancel &cancel = {});
+Audio resampleWindow(const Audio &, double from, double to, int64_t inputStart, int64_t outputStart, size_t frames,
+                     const Cancel &cancel = {});
 // References contain estimated bleed at the target microphone, already on its timeline.
 void applyQuLouYin(Audio &target, const Audio &references, double amount);
 void filter(Audio &, double rate, double hz, int slope, bool highPass, bool zeroPhase);
@@ -66,7 +67,8 @@ struct Prepared {
     Audio audio;
     std::vector<Clip> clips;
 };
-Prepared prepareAudio(const Session &, const Track &, double rate, const Settings &,bool stopBeforeZaoYinMen=false);
+Prepared prepareAudio(const Session &, const Track &, double rate, const Settings &, bool stopBeforeZaoYinMen = false,
+                      const Cancel &cancel = {});
 double requestedGain(const Audio &, double rate, const var &gain, double maxBoost);
 struct XiaoFengQiReading;
 struct XiaoGuoQiChuanJieResult;
@@ -94,6 +96,7 @@ struct RenderOptions {
     double panLaw = -3;
     bool snapToGrid = false, drumMidi=true, spikes=false, click=false, levelEnvelope=true;
     std::optional<bool> splitParts;
+    bool forceSerial = false;
 };
 struct RenderResult {
     File folder;

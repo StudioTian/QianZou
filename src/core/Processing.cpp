@@ -141,11 +141,11 @@ void removeDc(Audio &a, double rate) {
                 x -= dc;
     }
 }
-Audio corrected(const Session &s, const Track &t, double target, const Settings &settings) {
+Audio corrected(const Session &s, const Track &t, double target, const Settings &settings, const Cancel &cancel) {
     double rate = 0;
     auto a = readAudio(s.trackRoot.getChildFile(t.sourceName()), rate);
     if (rate != target)
-        a = resample(a, rate, target);
+        a = resample(a, rate, target, cancel);
     if (enabled(t.plan["dc"]))
         removeDc(a, target);
     if (a.size() == 2 && enabled(t.plan["polarity"]))
@@ -255,7 +255,8 @@ Audio readAudio(const File &f, double &rate) {
     if (!r || r->numChannels < 1 || r->numChannels > 64 || r->lengthInSamples < 0)
         throw std::runtime_error(("Cannot read " + f.getFullPathName()).toStdString());
     rate = r->sampleRate;
-    Audio a(r->numChannels, Signal((size_t)r->lengthInSamples));
+    Audio a(r->numChannels);
+    for (auto &channel : a) channel.resize((size_t)r->lengthInSamples);
     constexpr int block = 8192;
     std::vector<std::vector<int>> buf(r->numChannels, std::vector<int>(block));
     std::vector<int *> ptr;
@@ -275,7 +276,8 @@ Audio readAudio(const File &f, double &rate) {
     }
     return a;
 }
-Audio resampleWindow(const Audio &in, double from, double to, int64_t inputStart, int64_t outputStart, size_t frames) {
+Audio resampleWindow(const Audio &in, double from, double to, int64_t inputStart, int64_t outputStart, size_t frames,
+                     const Cancel &cancel) {
     if (from <= 0 || to <= 0)
         throw std::runtime_error("Invalid sample rate");
     if (from == to || in.empty())
@@ -302,9 +304,11 @@ Audio resampleWindow(const Audio &in, double from, double to, int64_t inputStart
         }
         lastRatio = ratio;
     }
-    Audio out(in.size(), Signal(frames));
-    for (size_t c = 0; c < in.size(); ++c)
+    Audio out(in.size());
+    for (size_t c = 0; c < in.size(); ++c) {
+        out[c].resize(frames);
         for (size_t i = 0; i < out[c].size(); ++i) {
+            if (i % 8192 == 0 && cancel && cancel()) throw std::runtime_error("Cancelled");
             double pos = (outputStart + int64_t(i)) / ratio;
             auto centre = (int64_t)std::floor(pos);
             double phase = (pos - centre) * phases;
@@ -322,12 +326,13 @@ Audio resampleWindow(const Audio &in, double from, double to, int64_t inputStart
             }
             out[c][i] = std::lerp(a, b, frac);
         }
+    }
     return out;
 }
-Audio resample(const Audio &in, double from, double to) {
+Audio resample(const Audio &in, double from, double to, const Cancel &cancel) {
     if (from <= 0 || to <= 0) throw std::runtime_error("Invalid sample rate");
     if (from == to || in.empty()) return in;
-    return resampleWindow(in, from, to, 0, 0, (size_t)std::llround(in.front().size() * to / from));
+    return resampleWindow(in, from, to, 0, 0, (size_t)std::llround(in.front().size() * to / from), cancel);
 }
 void filter(Audio &a, double rate, double hz, int slope, bool high, bool zero) {
     hz = std::clamp(hz, 5., rate * .48);
@@ -522,8 +527,8 @@ void applyClips(Audio &a, double rate, const std::vector<Clip> &clips) {
             s[i] *= gain;
     }
 }
-static Audio drumCorrected(const Session &s, const Track &t, double rate, const Settings &settings) {
-    auto audio = corrected(s, t, rate, settings);
+static Audio drumCorrected(const Session &s, const Track &t, double rate, const Settings &settings, const Cancel &cancel) {
+    auto audio = corrected(s, t, rate, settings, cancel);
     auto bleed = value(t.plan["quLouYin"]);
     if ((bool)bleed["enabled"] && (double)bleed["amount"] > 0 && bleed["references"].isArray()) {
         const auto &refs = *bleed["references"].getArray();
@@ -531,7 +536,7 @@ static Audio drumCorrected(const Session &s, const Track &t, double rate, const 
             Track mic;
             mic.name = ref["name"].toString();
             mic.plan = ref["corrections"];
-            auto lanes = corrected(s, mic, rate, settings);
+            auto lanes = corrected(s, mic, rate, settings, cancel);
             double scale = (double)ref["spill"] / lanes.size();
             auto mono = std::move(lanes.front());
             for (auto &x : mono) x *= scale;
@@ -553,6 +558,7 @@ static Audio drumCorrected(const Session &s, const Track &t, double rate, const 
             auto length = int64_t(audio.front().size());
             auto walk = [&](auto process) {
                 for (int64_t start = spectrum.hop - spectrum.size; start < length; start += group * spectrum.hop) {
+                    if (cancel && cancel()) throw std::runtime_error("Cancelled");
                     int n = int(std::min<int64_t>(group, (length - start + spectrum.hop - 1) / spectrum.hop));
                     process(start, n, int(n * bands * sizeof(double)));
                 }
@@ -585,15 +591,16 @@ static Audio drumCorrected(const Session &s, const Track &t, double rate, const 
     }
     return audio;
 }
-Prepared prepareAudio(const Session &s, const Track &t, double rate, const Settings &settings,bool stopBeforeZaoYinMen) {
+Prepared prepareAudio(const Session &s, const Track &t, double rate, const Settings &settings, bool stopBeforeZaoYinMen,
+                      const Cancel &cancel) {
     Prepared p;
-    p.audio = drumCorrected(s, t, rate, settings);
+    p.audio = drumCorrected(s, t, rate, settings, cancel);
     auto partner = t.plan["joinTrack"].toString();
     if (partner.isNotEmpty()) {
         Track other;
         other.name = partner;
         other.plan = t.plan["joinPlan"];
-        auto right = drumCorrected(s, other, rate, settings);
+        auto right = drumCorrected(s, other, rate, settings, cancel);
         if (p.audio.size() != 1 || right.size() != 1)
             throw std::runtime_error("Stereo join requires two mono files");
         double match = t.plan.getProperty("joinGain", 1.);
@@ -604,6 +611,7 @@ Prepared prepareAudio(const Session &s, const Track &t, double rate, const Setti
         p.audio.push_back(std::move(right[0]));
     }
     for (bool hp : {true, false}) {
+        if (cancel && cancel()) throw std::runtime_error("Cancelled");
         auto op = t.plan[hp ? "hpf" : "lpf"];
         if (!enabled(op))
             continue;
@@ -616,6 +624,7 @@ Prepared prepareAudio(const Session &s, const Track &t, double rate, const Setti
     if(stopBeforeZaoYinMen)return p;
     if (enabled(t.plan["zaoYinMen"]))
         applyZaoYinMen(p.audio, rate, value(t.plan["zaoYinMen"]));
+    if (cancel && cancel()) throw std::runtime_error("Cancelled");
     applyDengHuaQi(p.audio, rate, value(t.plan["dengHuaQi"]), t.data);
     if (enabled(t.plan["quChuJingYin"]))
         p.clips = quChuJingYinClips(p.audio, rate, value(t.plan["quChuJingYin"]));
@@ -641,7 +650,7 @@ Levels processOutput(Audio &a, double rate, double gain, double ceiling, const v
     if (rate * .5 > 20000.)
         zeroFilter(a, rate, 20000, 4, false, true);
     if (enabled(xiaoFengQi)) {
-        auto result = applyXiaoFengQi(a, rate, value(xiaoFengQi), ceiling);
+        auto result = applyXiaoFengQi(a, rate, value(xiaoFengQi), ceiling, cancel);
         if (reading)
             *reading = result;
     }
