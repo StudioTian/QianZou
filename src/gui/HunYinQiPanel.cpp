@@ -1123,12 +1123,11 @@ void HunYinQiPanel::setRemoved(const String &id, bool removed) {
     std::map<String, std::pair<bool, bool>> listening;
     for (auto &c : desk.channels)
         listening[c.id] = {c.mute, c.solo};
-    HunYinQiDesk revised(review, saved);
+    HunYinQiDesk revised(review, saved, 0., std::move(desk.overview));
     for (auto &c : revised.channels)
         if (auto i = listening.find(c.id); i != listening.end()) std::tie(c.mute, c.solo) = i->second;
     for (int i = 0; i < int(revised.channels.size()); ++i)
         if (revised.channels[i].id == focus) revised.select(i, false, false, false);
-    revised.overview = std::move(desk.overview);
     desk = std::move(revised);
     buildStrips();
     sync(false);
@@ -1162,7 +1161,7 @@ void HunYinQiPanel::installReview(Review rebuilt) {
     review = std::move(rebuilt);
     auto stored=draft["hunYinQi"]["channels"];if(auto* values=stored.getDynamicObject()){
         auto entries=saved["channels"];for(auto& p:values->getProperties())if(!entries.hasProperty(p.name))put(entries,p.name,p.value);}
-    HunYinQiDesk revised(review, saved);
+    HunYinQiDesk revised(review, saved, 0., std::move(desk.overview));
     std::map<String, const HunYinQiChannel *> oldChannels;
     for (auto &channel : desk.channels) oldChannels.emplace(channel.id, &channel);
     for (int i = 0; i < (int)revised.channels.size(); ++i) {
@@ -1174,7 +1173,6 @@ void HunYinQiPanel::installReview(Review rebuilt) {
         if (c.id == focus)
             revised.select(i, false, false, false);
     }
-    revised.overview = std::move(desk.overview);
     desk = std::move(revised);
     put(draft, "hunYinQi", desk.save());
     if (ctx.live) {

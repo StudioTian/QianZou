@@ -529,12 +529,12 @@ class SnapshotCapture {
         player.update(section, desk, 0, {});
         player.prepareToPlay(16, rate);
         HunYinQiPlayer::Frame frame;
-        int visits = 0;
-        require(player.render(*player.newest, (boundary - 1.) / rate, &frame, 1, false, &visits) == 1 &&
-                    visits > 0 && frame.master.l != 0., "processed route was silent before its stored end");
-        visits = 0;
-        require(player.render(*player.newest, 2., &frame, 1, false, &visits) == 1 &&
-                    visits == 0 && frame.master.l == 0., "visited a processed lane past its stored end");
+        HunYinQiPlayer::RenderTrace trace;
+        require(player.render(*player.newest, (boundary - 1.) / rate, &frame, 1, false, &trace) == 1 &&
+                    trace.laneVisits > 0 && frame.master.l != 0., "processed route was silent before its stored end");
+        trace.laneVisits = 0;
+        require(player.render(*player.newest, 2., &frame, 1, false, &trace) == 1 &&
+                    trace.laneVisits == 0 && frame.master.l == 0., "visited a processed lane past its stored end");
     }
     static void checkProgressiveOutput(const HunYinQiDesk &desk, std::shared_ptr<const HunYinQiBlock> block) {
         auto section = std::make_shared<HunYinQiSection>();
@@ -578,6 +578,13 @@ class SnapshotCapture {
         player.getNextAudioBlock({&bus, 0, 16});
         require(bus.getSample(0, 6) == 3.f / 16 && bus.getSample(0, 7) == 3.5f / 16 &&
                     bus.getSample(0, 8) == 4.f / 16, "resampling held the last sample at a page boundary");
+        HunYinQiPlayer::RenderTrace trace;
+        juce::ScopedValueSetter tracing(player.renderTrace, &trace);
+        player.seek(0);
+        player.getNextAudioBlock({&bus, 0, 16});
+        require(trace.acquired == 3 && trace.pageChanges == 2 && trace.routeVisits == 2 &&
+                    trace.wetRouteVisits == 2 && trace.laneVisits == 2 && bus.getSample(0, 7) == 3.5f / 16,
+                "startup trace lost a page or counted interpolation lookahead as another rendered route");
     }
     static void devices(TinySession &s) {
         struct Headless final : juce::AudioDeviceManager {
@@ -701,8 +708,13 @@ class SnapshotCapture {
                 p.refreshReview();
             }
         };
-        remove(*panel, panel->desk.channels.back().id);
+        const auto *overview = panel->desk.overview.data();
+        auto temporaryOverviews = peakLiveSampleBuffers(panel->desk.overview.size(), [&] {
+            remove(*panel, panel->desk.channels.back().id);
+        });
         require(panel->desk.channels[panel->desk.primary].id == id, "removing another track changed selection");
+        require(temporaryOverviews == 0 && panel->desk.overview.data() == overview,
+                "removing a track rebuilt the retained song overview");
     }
     static void playbackDuringRefresh(TinySession &s) {
         struct Gate {

@@ -21,6 +21,9 @@
 #include <dirent.h>
 #include <sys/resource.h>
 #endif
+#if JUCE_MAC
+#include <mach/mach.h>
+#endif
 
 namespace qianzou::ui {
 namespace {
@@ -97,6 +100,62 @@ uint64_t peakBytes() {
 #endif
 #endif
 }
+
+#if JUCE_MAC
+struct TaskEvents {
+    int64_t faults = -1, pageins = -1, decompressions = -1, compressedBytes = -1;
+    static TaskEvents sample() {
+        TaskEvents result;
+        task_events_info_data_t events{};
+        mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_EVENTS_INFO, reinterpret_cast<task_info_t>(&events), &count) == KERN_SUCCESS) {
+            result.faults = events.faults;
+            result.pageins = events.pageins;
+        }
+#ifdef TASK_VM_INFO_REV5_COUNT
+        task_vm_info_data_t vm{};
+        count = TASK_VM_INFO_REV5_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS) {
+            result.compressedBytes = vm.compressed;
+            if (count >= TASK_VM_INFO_REV5_COUNT) result.decompressions = vm.decompressions;
+        }
+#endif
+        return result;
+    }
+
+    void printSince(const TaskEvents &before) const {
+        auto delta = [](int64_t a, int64_t b) { return a >= 0 && b >= a ? b - a : -1; };
+        std::cout << " task_faults=" << delta(before.faults, faults)
+                  << " task_pageins=" << delta(before.pageins, pageins)
+                  << " task_decompressions=" << delta(before.decompressions, decompressions)
+                  << " task_compressed_bytes=" << compressedBytes;
+    }
+};
+#endif
+
+struct StartupBlock {
+    double work = -1, cpuMs = 0, wallMs = 0;
+    size_t index = 0, frame = 0, advanced = 0, pageFrames = 0, routes = 0, routeVisits = 0, wetRouteVisits = 0, lanes = 0;
+    int acquired = 0, pageChanges = 0;
+    bool switched = false;
+#if JUCE_MAC
+    TaskEvents before, after;
+#endif
+    void print() const {
+        std::cout << "Mixer startup_block=" << index << " work_ratio=" << work << " cpu_ms=" << cpuMs
+                  << " wall_ms=" << wallMs << " frame=" << frame << " advanced=" << advanced
+                  << " scene_switched=" << switched << " routes=" << routes << " route_visits=" << routeVisits
+                  << " wet_route_visits=" << wetRouteVisits << " lane_visits=" << lanes
+                  << " pages_acquired=" << acquired << " page_changes=" << pageChanges;
+        if (pageFrames && advanced)
+            std::cout << " first_page=" << frame / pageFrames << " last_page=" << (frame + advanced - 1) / pageFrames
+                      << " frame_in_page=" << frame % pageFrames;
+#if JUCE_MAC
+        after.printSince(before);
+#endif
+        std::cout << '\n';
+    }
+};
 
 struct Resources {
     std::atomic<bool> stop{false}, sampleError{false};
@@ -582,6 +641,10 @@ class MixerStress final : private juce::Timer {
     }
     void action(const String &name, const std::function<void()> &perform,
                 const std::function<bool()> &visible) {
+#if JUCE_MAC
+        const bool reportMemory = name == "mixer.remove";
+        auto before = reportMemory ? TaskEvents::sample() : TaskEvents{};
+#endif
         auto cpu = threadMs();
         auto t = now();
         perform();
@@ -589,8 +652,15 @@ class MixerStress final : private juce::Timer {
         bool applied = visible();
         auto reflected = now() - t;
         auto work = threadMs() - cpu;
+#if JUCE_MAC
+        auto after = reportMemory ? TaskEvents::sample() : TaskEvents{};
+#endif
         std::cout << "action=" << name << " handler_ms=" << elapsed << " visible_ms=" << reflected
-                  << " cpu_ms=" << work << std::endl;
+                  << " cpu_ms=" << work;
+#if JUCE_MAC
+        if (reportMemory) after.printSince(before);
+#endif
+        std::cout << std::endl;
         observeAction(name, reflected, work);
         require(applied, "Action did not update the visible model synchronously: " + name);
     }
@@ -643,6 +713,7 @@ class MixerStress final : private juce::Timer {
     std::unique_ptr<OfflineAudioThread> device;
     std::future<void> audio, earlyAudio, savedState;
     std::unique_ptr<OfflineAudioThread> earlyDevice;
+    std::array<StartupBlock, 8> startupTail;
 
     void observeAction(const String &name, double wall, double cpu) {
         if (timing.enforceLimits && !timing.within(wall, cpu, 100., 500.)) {
@@ -692,18 +763,51 @@ class MixerStress final : private juce::Timer {
 #endif
         CallbackClock cadence;
         size_t pos = 0, elapsedFrames = 0;
+        HunYinQiPlayer::RenderTrace trace;
+        juce::ScopedValueSetter tracing(player.renderTrace, early ? &trace : nullptr);
         double lastAdvance = now();
         while (pos < frames) {
             checkSignal();
             int n = int(std::min<size_t>(quantum, frames - pos));
+            StartupBlock block;
+            const auto priorScene = reinterpret_cast<uintptr_t>(player.active);
+            trace.acquired = trace.pageChanges = 0;
+            trace.routeVisits = trace.wetRouteVisits = trace.laneVisits = 0;
+#if JUCE_MAC
+            if (early) block.before = TaskEvents::sample();
+#endif
             auto cpu = threadMs();
             auto at = now();
             player.audioDeviceIOCallbackWithContext(nullptr, 0, bus.getArrayOfWritePointers(), 2, n, {});
             auto elapsed = now() - at;
             auto cpuMs = threadMs() - cpu;
+#if JUCE_MAC
+            if (early) block.after = TaskEvents::sample();
+#endif
             auto reached = size_t(std::llround((player.position() - section->stretch.start) * rate));
             require(reached >= pos && reached <= pos + n, "Unexpected playback position");
-            times.record({elapsed, cpuMs, 1000. * n / rate}, cpuClockTickMs, 1000. * (pos + n - reached) / rate);
+            auto work = times.record({elapsed, cpuMs, 1000. * n / rate}, cpuClockTickMs, 1000. * (pos + n - reached) / rate);
+            if (early && work > startupTail.back().work) {
+                block.work = work;
+                block.cpuMs = cpuMs;
+                block.wallMs = elapsed;
+                block.index = times.count - 1;
+                block.frame = pos;
+                block.advanced = reached - pos;
+                block.switched = reinterpret_cast<uintptr_t>(player.active) != priorScene;
+                block.acquired = trace.acquired;
+                block.pageChanges = trace.pageChanges;
+                block.routeVisits = trace.routeVisits;
+                block.wetRouteVisits = trace.wetRouteVisits;
+                block.lanes = trace.laneVisits;
+                if (const auto *scene = player.active) {
+                    block.routes = scene->routing->meters.size();
+                    if (scene->section->pages) block.pageFrames = scene->section->pages->pageFrames;
+                }
+                auto at = std::find_if(startupTail.begin(), startupTail.end(), [&](const auto &b) { return work > b.work; });
+                std::move_backward(at, startupTail.end() - 1, startupTail.end());
+                *at = block;
+            }
             if (reached != pos + n) ++(early ? earlyUnderruns : underruns);
             if (reached > pos) lastAdvance = now();
             auto stalled = now() - lastAdvance;
@@ -801,6 +905,8 @@ class MixerStress final : private juce::Timer {
             }
             if (earlyAudio.valid() && earlyAudio.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 earlyAudio.get();
+                for (const auto &block : startupTail)
+                    if (block.work >= 0) block.print();
                 std::cout << "Mixer initial_playback_s=" << std::min(2., panel->desk.duration)
                           << " early_underruns=" << earlyUnderruns << " early_worst_block_x="
                           << (startup.worstWall ? 1. / startup.worstWall : 0.) << std::endl;

@@ -2,6 +2,7 @@
 #include "Music.h"
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 #include <cmath>
@@ -47,7 +48,8 @@ struct HunYinQiDesk {
     var prior, initialMarkers, markerBasis;
     BeatGrid grid;
     double renderLeadIn = 0;
-    HunYinQiDesk(const Review &, const var &saved, double tempo = 0);
+    HunYinQiDesk(const Review &, const var &saved, double tempo = 0,
+                 std::optional<std::vector<double>> retainedOverview = std::nullopt);
     void startFaders(const std::map<String, double> &levels);
     void select(int, bool ctrl = false, bool shift = false, bool passSolo = true);
     std::set<int> moveFader(int, double delta, bool alt = false, size_t *linkVisits = nullptr);

@@ -183,6 +183,29 @@ int localeLayoutTests(const File& fixture) {
         auto &list = *dynamic_cast<juce::TableListBox *>(table.getChildComponent(0));
         auto &header = list.getHeader();
         table.setSize(1900, 240); table.rebuild(false, t.name);
+        struct SelectionObserver : juce::TableListBoxModel {
+            int changes = 0;
+            int getNumRows() override { return 1; }
+            void paintRowBackground(Graphics &, int, int, int, bool) override {}
+            void paintCell(Graphics &, int, int, int, int, bool) override {}
+            juce::Component *refreshComponentForCell(int, int, bool, juce::Component *existing) override {
+                return existing;
+            }
+            void selectedRowsChanged(int) override { ++changes; }
+        } observer;
+        auto *model = list.getTableListBoxModel();
+        list.setModel(&observer);
+        observer.changes = 0;
+        table.rebuild(false, t.name);
+        const bool keptSelection = list.getSelectedRow() == 0 && observer.changes == 0;
+        const auto original = t.name;
+        t.name = "Replacement.wav";
+        table.rebuild(false, original);
+        const bool selectedReplacement = list.getSelectedRow() == 0 && observer.changes > 0;
+        t.name = original;
+        list.setModel(model);
+        expect(keptSelection, "refreshing the selected track transiently changed the table selection");
+        expect(selectedReplacement, "a replacement at the same row did not announce its selection");
         int active = 0, editor = 0;
         table.showProcess = [&] { ++active; };
         table.columnEditor = [&](int id) { editor = id; };

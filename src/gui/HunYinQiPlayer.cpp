@@ -112,7 +112,10 @@ void HunYinQiPlayer::seek(double at) {
     requested = at;
 }
 template <typename Counter>
-int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, int count, bool meters, Counter laneVisits) {
+int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, int count, bool meters, Counter counter) {
+    if constexpr (std::is_null_pointer_v<Counter>) {
+        if (renderTrace) return render(scene, seconds, frames, count, meters, renderTrace);
+    }
     auto &s = *scene.section;
     double at = (seconds - s.stretch.start) * s.rate;
     if (std::abs(at - std::round(at)) < 1.e-6) at = std::round(at);
@@ -120,8 +123,22 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
     size_t offset = size_t(at), first = 2u * s.rate, step = 4u * s.rate;
     size_t page = s.pages ? offset / s.pages->pageFrames : offset < first ? 0 : 1 + (offset - first) / step;
     size_t local = s.pages ? offset % s.pages->pageFrames : page ? (offset - first) % step : offset;
+    auto acquire = [&](size_t index, int &slot, bool prefetch) -> const HunYinQiBlock * {
+        if (!s.pages) return index < s.blocks.size() ? s.blocks[index].get() : nullptr;
+        const auto *b = s.pages->acquire(index, slot, prefetch);
+        if constexpr (std::is_same_v<Counter, RenderTrace *>) {
+            if (b) {
+                auto address = reinterpret_cast<uintptr_t>(b);
+                ++counter->acquired;
+                counter->pageChanges += index != counter->lastPage || address != counter->lastBlock;
+                counter->lastPage = index;
+                counter->lastBlock = address;
+            }
+        }
+        return b;
+    };
     int slot = -1;
-    auto *block = s.pages ? s.pages->acquire(page, slot) : page < s.blocks.size() ? s.blocks[page].get() : nullptr;
+    auto *block = acquire(page, slot, true);
     if (!block || local >= block->frames) {
         if (s.pages) s.pages->release(slot);
         return 0;
@@ -142,9 +159,7 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
             fraction[j] = x - sourceIndex[j];
         }
         if (n && sourceIndex[n - 1] + 1 == block->frames && offset - local + block->frames < s.ready)
-            following = s.pages                      ? s.pages->acquire(page + 1, followingSlot, false)
-                        : page + 1 < s.blocks.size() ? s.blocks[page + 1].get()
-                                                     : nullptr;
+            following = acquire(page + 1, followingSlot, false);
     }
     auto read = [&](const auto &lane, int j, const std::vector<double> *continuation) {
         if (native) return lane[local + j];
@@ -158,10 +173,13 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
     int firstColumn = firstStrip.load(std::memory_order_relaxed),
         endColumn = endStrip.load(std::memory_order_relaxed);
     int split = rowSplit.load(std::memory_order_relaxed);
-    for (size_t k = 0; k < std::min(scene.routing->meters.size(), block->stems.size()); ++k) {
+    const auto routes = std::min(scene.routing->meters.size(), block->stems.size());
+    if constexpr (std::is_same_v<Counter, RenderTrace *>) counter->routeVisits += routes;
+    for (size_t k = 0; k < routes; ++k) {
         const auto &r = (*scene.channels[k / Scene::pageSize])[k % Scene::pageSize];
         auto &stem = block->stems[k];
         auto &audio = scene.controls.after && !stem.after.empty() ? stem.after : stem.before;
+        if constexpr (std::is_same_v<Counter, RenderTrace *>) counter->wetRouteVisits += &audio == &stem.after;
         if (audio.empty() || !block->frames) continue;
         double match = 1.;
         if (!scene.controls.after && scene.controls.yinLiangPiPei)
@@ -173,7 +191,7 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
         bool meterStrip = meters && column >= firstColumn && column < endColumn;
         if (!meterStrip && ((!g && !selected) || (native && scene.controls.after && stem.silentAfter))) continue;
         for (size_t c = 0; c < audio.size(); ++c) {
-            if constexpr (!std::is_null_pointer_v<Counter>) ++*laneVisits;
+            if constexpr (std::is_same_v<Counter, RenderTrace *>) ++counter->laneVisits;
             auto &lane = audio[c];
             if (lane.size() < block->frames) continue;
             double left = (c == 0 ? g * r.l / norm : 0.);
@@ -234,7 +252,7 @@ int HunYinQiPlayer::render(const Scene &scene, double seconds, Frame *frames, in
     }
     return n;
 }
-template int HunYinQiPlayer::render(const Scene &, double, Frame *, int, bool, int *);
+template int HunYinQiPlayer::render(const Scene &, double, Frame *, int, bool, RenderTrace *);
 void HunYinQiPlayer::audioDeviceIOCallbackWithContext(const float *const *, int, float *const *outputs,
                                                       int channels, int samples,
                                                       const juce::AudioIODeviceCallbackContext &) {

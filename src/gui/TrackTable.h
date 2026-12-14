@@ -66,16 +66,27 @@ class TrackTable final : public juce::Component, private juce::TableListBoxModel
     }
     void rebuild(bool hide, const String &prefer) {
         juce::ScopedValueSetter guard(updating, true);
+        const int previousRow = table.getSelectedRow();
+        const auto *previousTrack = at(previousRow);
+        const bool wasPreferred = previousTrack && previousTrack->name == prefer && table.getNumSelectedRows() == 1;
         rows = trackRows(reviewed, hide);
         table.updateContent();
-        table.deselectAllRows();
         int row = 0;
+        bool keepSelection = false;
         for (int i = 0; i < (int)rows.size(); ++i)
             if (at(i)->name == prefer) {
                 row = i;
+                keepSelection = wasPreferred && previousRow == row;
                 break;
             }
-        if (!rows.empty()) table.selectRow(row, false, true);
+        const auto *view = table.getViewport();
+        const int rowY = row * table.getRowHeight() - view->getViewPositionY();
+        const bool inView = rowY >= 0 && rowY + table.getRowHeight() < view->getMaximumVisibleHeight();
+        // A deselect/select pair rebinds every visible cell twice.
+        if (!inView || !keepSelection) {
+            table.deselectAllRows();
+            if (!rows.empty()) table.selectRow(row, false, true);
+        }
         table.repaint();
         if (selected) selected(rows.empty() ? String{} : at(row)->name);
     }

@@ -109,7 +109,9 @@ bool isDouble(const Track &a, const Track &b) {
             words.contains("copy"));
 }
 } // namespace
-HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bpm(tempo), prior(saved) {
+HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo,
+                           std::optional<std::vector<double>> retainedOverview)
+    : bpm(tempo), overview(retainedOverview ? std::move(*retainedOverview) : std::vector<double>(1024)), prior(saved) {
     grid = beatGrid(r.music);
     if (tempo > 0)
         grid.bpm = tempo;
@@ -117,7 +119,6 @@ HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bp
     started = saved.getProperty("started", false);
     master = saved.getProperty("master", 0.);
     reference = saved["reference"].toString();
-    overview.resize(1024);
     std::map<String, var> savedChannels;
     if (auto *obj = saved["channels"].getDynamicObject())
         for (auto &entry : obj->getProperties())
@@ -131,7 +132,8 @@ HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bp
             duration = std::max(duration, double(t.plan["timelineStart"]) + (double)t.data["samples"] / (double)t.data["rate"] + xiaoGuoQiChuanJieTailSeconds(value(t.plan["xiaoGuoQiChuanJie"])));
     }
     for (auto &t : r.tracks) {
-        if (t.parent.isEmpty() && duration > 0 && (double)t.data["rate"] > 0 && (t.enabled || t.hunYinQi) && !t.removed) {
+        if (!retainedOverview && t.parent.isEmpty() && duration > 0 && (double)t.data["rate"] > 0 &&
+            (t.enabled || t.hunYinQi) && !t.removed) {
             auto &hi = t.data["waveMax"], &lo = t.data["waveMin"];
             double length = (double)t.data["samples"] / (double)t.data["rate"];
             double start = t.plan["timelineStart"];

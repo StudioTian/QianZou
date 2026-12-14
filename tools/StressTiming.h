@@ -39,14 +39,15 @@ struct CallbackTiming {
     static constexpr size_t windowSize = 16;
     static constexpr double target = 1. / 1.5;
 
-    void record(Block b, double clockResolutionMs, double missingMs = 0.) {
+    double record(Block b, double clockResolutionMs, double missingMs = 0.) {
         auto cost = b.wallMs / b.periodMs;
         if (cost > worstWall) {
             worstWall = cost;
             worstBlock = count;
         }
         worstCpu = std::max(worstCpu, b.cpuMs / b.periodMs);
-        worstWork = std::max(worstWork, work(b, clockResolutionMs));
+        const auto blockWork = work(b, clockResolutionMs);
+        worstWork = std::max(worstWork, blockWork);
         totalWall += b.wallMs;
         totalPeriod += b.periodMs - missingMs;
         auto &old = window[count++ % windowSize];
@@ -55,6 +56,7 @@ struct CallbackTiming {
         sum.periodMs += b.periodMs - old.periodMs;
         old = b;
         if (count >= windowSize) worstWindow = std::max(worstWindow, work(sum, clockResolutionMs));
+        return blockWork;
     }
 
     template <class Maximum> void check(StressTiming mode, Maximum maximum) const {

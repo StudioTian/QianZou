@@ -64,8 +64,16 @@ class HunYinQiPlayer final : private juce::AudioIODeviceCallback {
         Stereo monitor, master;
         double preSquared = 0;
     };
+    struct RenderTrace {
+        uintptr_t lastBlock = 0;
+        size_t lastPage = SIZE_MAX;
+        int acquired = 0, pageChanges = 0;
+        size_t routeVisits = 0, wetRouteVisits = 0, laneVisits = 0;
+    };
+    // Set and consumed only on the offline device thread.
+    RenderTrace *renderTrace = nullptr;
     template <typename Counter = std::nullptr_t>
-    int render(const Scene &, double seconds, Frame *, int count, bool meters, Counter laneVisits = nullptr);
+    int render(const Scene &, double seconds, Frame *, int count, bool meters, Counter counter = nullptr);
     void collectScenes();
     void publish(std::shared_ptr<const Scene>);
     std::shared_ptr<const Scene> newest;
