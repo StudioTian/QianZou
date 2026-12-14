@@ -1,4 +1,9 @@
 #include "Music.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <map>
 #include <numbers>
 #include <numeric>
 #include <set>

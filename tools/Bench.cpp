@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <thread>
 #if JUCE_WINDOWS
 #include <windows.h>
 #include <psapi.h>

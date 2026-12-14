@@ -2,6 +2,8 @@
 #include "Version.h"
 #include "core/Platform.h"
 #include "AiPanel.h"
+#include <functional>
+#include <set>
 
 namespace qianzou::ui {
 using Safe = juce::Component::SafePointer<Workbench>;

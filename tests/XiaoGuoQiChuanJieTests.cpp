@@ -2,7 +2,11 @@
 #include "core/HunYinQi.h"
 #include "CompoundReader.h"
 #include "../tools/SnapshotSession.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <iostream>
+#include <map>
 #include <numbers>
 using namespace qianzou;
 int xiaoGuoQiChuanJieTests(const File &root) {

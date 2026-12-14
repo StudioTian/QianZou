@@ -1,6 +1,7 @@
 #include "gui/SessionPanels.h"
 #include "core/RenderMedia.h"
 #include "TestDiagnostics.h"
+#include <cmath>
 #include <numbers>
 
 using namespace qianzou;

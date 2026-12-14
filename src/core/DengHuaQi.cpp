@@ -1,4 +1,10 @@
 #include "DengHuaQi.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <map>
 #include <numbers>
 #include <bit>
 #include <numeric>

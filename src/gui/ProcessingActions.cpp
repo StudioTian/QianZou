@@ -1,4 +1,10 @@
 #include "Workbench.h"
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <future>
+#include <map>
+#include <mutex>
 
 namespace qianzou::ui {
 namespace {

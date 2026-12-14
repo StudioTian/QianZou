@@ -2,6 +2,8 @@
 #include "ReviewModel.h"
 #include "core/Locale.h"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <algorithm>
+#include <map>
 #include <span>
 
 namespace qianzou::ui {

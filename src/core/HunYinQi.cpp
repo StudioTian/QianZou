@@ -1,8 +1,11 @@
 #include "HunYinQi.h"
 #include "XiaoGuoQiChuanJie.h"
+#include <algorithm>
 #include <cmath>
+#include <map>
 #include <numbers>
 #include <numeric>
+#include <set>
 namespace qianzou {
 double faderPosition(double db) {
     return std::pow(std::clamp((db - faderFloor) / (faderTop - faderFloor), 0., 1.), 2.);

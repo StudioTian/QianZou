@@ -1,5 +1,8 @@
 #pragma once
 #include "Style.h"
+#include <algorithm>
+#include <cmath>
+#include <functional>
 
 namespace qianzou::ui {
 enum class SessionAction { rename, hide, restore, remove, select, create, restart };

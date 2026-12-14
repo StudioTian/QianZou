@@ -1,7 +1,13 @@
 #include "Editors.h"
 #include "OriginalPlayer.h"
 #include "core/XiaoGuoQiChuanJieFilters.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <future>
 #include <thread>
 
 namespace qianzou::ui {

@@ -1,5 +1,10 @@
 #include "core/HunYinQi.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <map>
 #include <numbers>
 #include <stdexcept>
 

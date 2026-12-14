@@ -1,5 +1,10 @@
 #include "Workbench.h"
 #include "core/RenderMedia.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <future>
 
 namespace qianzou::ui {
 using Safe = juce::Component::SafePointer<Workbench>;

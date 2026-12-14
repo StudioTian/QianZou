@@ -1,8 +1,15 @@
 #pragma once
 #include "Core.h"
 #include "HunYinQiDsp.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <future>
 #include <numeric>
+#include <stdexcept>
+#include <vector>
 
 namespace qianzou {
 // Workers only see the stop flag. Client progress and cancellation callbacks stay on the render thread.

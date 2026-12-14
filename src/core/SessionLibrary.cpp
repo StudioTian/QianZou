@@ -1,6 +1,8 @@
 #include "SessionLibrary.h"
 #include "Music.h"
 #include "Locale.h"
+#include <algorithm>
+#include <map>
 #include <set>
 
 namespace qianzou {

@@ -10,7 +10,12 @@
 #include "gui/AiPanel.h"
 #include "DrumFixture.h"
 #include "SnapshotSession.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <set>
 
 namespace qianzou::ui {

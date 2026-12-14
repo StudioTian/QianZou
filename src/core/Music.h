@@ -1,5 +1,7 @@
 #pragma once
 #include "Processing.h"
+#include <array>
+#include <map>
 
 namespace qianzou {
 struct BeatGrid {

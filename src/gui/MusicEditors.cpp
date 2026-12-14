@@ -1,6 +1,14 @@
 #include "Editors.h"
 #include "OriginalPlayer.h"
 #include "core/HunYinQi.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <future>
+#include <map>
+#include <optional>
+#include <set>
 
 namespace qianzou::ui {
 namespace {

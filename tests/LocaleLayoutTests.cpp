@@ -2,8 +2,12 @@
 #include "../tools/SnapshotSession.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
+#if JUCE_LINUX
+#include <stdlib.h>
+#endif
 #if JUCE_MAC
 #include <CoreText/CoreText.h>
 #endif

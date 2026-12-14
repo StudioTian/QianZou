@@ -12,6 +12,8 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include "core/HunYinQi.h"
 #endif
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <thread>
 

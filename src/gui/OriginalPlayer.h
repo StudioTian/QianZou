@@ -2,6 +2,10 @@
 #include "AudioSnapshot.h"
 #include "core/Processing.h"
 #include <juce_audio_devices/juce_audio_devices.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <functional>
 
 namespace qianzou {
 inline double auditionBlend(double current,bool after,double rate) {

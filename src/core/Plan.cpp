@@ -2,6 +2,10 @@
 #include "DengHuaQi.h"
 #include "TiaoPingQi.h"
 #include "Music.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <map>
 #include <set>
 #include <regex>
 

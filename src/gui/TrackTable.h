@@ -1,6 +1,8 @@
 #pragma once
 #include "Style.h"
 #include "PlanControls.h"
+#include <algorithm>
+#include <functional>
 
 namespace qianzou::ui {
 class TrackTable final : public juce::Component, private juce::TableListBoxModel {

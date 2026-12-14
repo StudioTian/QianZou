@@ -1,5 +1,8 @@
 #include "CompoundReader.h"
 #include "core/Locale.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #if JUCE_WINDOWS
 #ifndef NOMINMAX

@@ -1,8 +1,13 @@
 #include "XiaoGuoQiChuanJie.h"
 #include "DengHuaQi.h"
 #include "Music.h"
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <complex>
+#include <cstdint>
+#include <functional>
 #include <numbers>
 #include <numeric>
 #include <stdexcept>

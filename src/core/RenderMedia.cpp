@@ -1,8 +1,13 @@
 #include "RenderMedia.h"
 #include "Locale.h"
 #include "SessionLibrary.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <map>
 #include <numbers>
 #include <numeric>
+#include <optional>
 namespace qianzou {
 namespace {
 using Signal = std::vector<double>;

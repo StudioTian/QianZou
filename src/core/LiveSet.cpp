@@ -1,4 +1,6 @@
 #include "Project.h"
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 namespace qianzou {
 namespace {

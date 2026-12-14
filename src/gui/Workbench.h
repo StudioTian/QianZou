@@ -4,7 +4,12 @@
 #include "TrackTable.h"
 #include "Editors.h"
 #include "core/Ai.h"
+#include <atomic>
+#include <functional>
 #include <future>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <thread>
 #include <condition_variable>
 

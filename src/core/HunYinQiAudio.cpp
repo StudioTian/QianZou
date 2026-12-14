@@ -4,14 +4,26 @@
 #include "HunYinQiReaders.h"
 #include "HunYinQiDsp.h"
 #include "XiaoGuoQiChuanJie.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <numeric>
 #include <bit>
+#include <optional>
+#include <set>
 #include <thread>
 #include <future>
 #include <condition_variable>
 #include <filesystem>
 #include <stdexcept>
 #if JUCE_MAC || JUCE_LINUX
+#include <cerrno>
 #include <unistd.h>
 #include <fcntl.h>
 #endif

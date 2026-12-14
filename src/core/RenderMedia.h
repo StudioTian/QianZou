@@ -1,5 +1,7 @@
 #pragma once
 #include "HunYinQi.h"
+#include <cstdint>
+#include <functional>
 namespace qianzou {
 var clipListData(const std::vector<Clip> &);
 struct DrumHit {

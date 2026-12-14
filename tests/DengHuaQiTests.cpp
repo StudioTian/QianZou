@@ -1,5 +1,7 @@
 #include "core/DengHuaQi.h"
 #include "core/HunYinQi.h"
+#include <algorithm>
+#include <cmath>
 #include <complex>
 #include <iostream>
 #include <numbers>

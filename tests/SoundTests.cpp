@@ -1,12 +1,16 @@
 #include "core/Yamnet.h"
 #include "core/Locale.h"
 #include "gui/ReviewModel.h"
+#include <algorithm>
+#include <cmath>
 #include <complex>
+#include <map>
 #include <numbers>
 #include <random>
 #include <regex>
 #include <set>
 #include <iostream>
+#include <span>
 
 using namespace qianzou;
 namespace {

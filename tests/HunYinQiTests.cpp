@@ -1,6 +1,11 @@
 #include "core/HunYinQi.h"
 #include "gui/ReviewModel.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <future>
+#include <map>
 #include <numbers>
 #include <iostream>
 #include <stdexcept>

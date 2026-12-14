@@ -4,8 +4,14 @@
 #include "Music.h"
 #include "RenderMedia.h"
 #include "SessionLibrary.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <latch>
+#include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 
 namespace qianzou {
 bool saveState(const File& file,const var& state){

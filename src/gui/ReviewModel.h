@@ -4,7 +4,11 @@
 #include "core/SessionLibrary.h"
 #include "core/Locale.h"
 #include "core/Yamnet.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <deque>
+#include <map>
 
 namespace qianzou::ui {
 enum Column {

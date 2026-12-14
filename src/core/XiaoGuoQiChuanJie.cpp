@@ -1,7 +1,15 @@
 #include "XiaoGuoQiChuanJie.h"
 #include "Platform.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <functional>
 #include <numbers>
+#include <optional>
 #include <set>
+#if !JUCE_WINDOWS
+#include <unistd.h>
+#endif
 namespace qianzou {
 namespace {
 struct Link {

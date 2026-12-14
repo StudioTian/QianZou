@@ -1,5 +1,8 @@
 #pragma once
 #include "Core.h"
+#include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
 
 namespace qianzou {

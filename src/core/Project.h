@@ -1,6 +1,7 @@
 #pragma once
 #include "TiaoPingQi.h"
 #include "RenderMedia.h"
+#include <optional>
 namespace qianzou {
 struct ProjectTrack {
     String name, family, colour, path, original, mediaHash;

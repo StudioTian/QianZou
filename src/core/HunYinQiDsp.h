@@ -1,8 +1,11 @@
 #pragma once
 #include <juce_core/juce_core.h>
+#include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
 #include <list>
+#include <mutex>
 
 namespace qianzou {
 uint64_t availableDspMemory();

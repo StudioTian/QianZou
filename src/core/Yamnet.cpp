@@ -1,7 +1,12 @@
 #include "Yamnet.h"
 #include "Processing.h"
 #include <juce_dsp/juce_dsp.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <mutex>
 #include <numbers>
+#include <span>
 
 namespace qianzou {
 namespace {

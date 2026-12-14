@@ -1,5 +1,9 @@
 #pragma once
 #include "Music.h"
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <map>
 #include <set>
 
 namespace qianzou {

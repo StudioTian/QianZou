@@ -3,6 +3,13 @@
 #include "Editors.h"
 #include "HunYinQiPlayer.h"
 #include "AudioSnapshot.h"
+#include <atomic>
+#include <functional>
+#include <future>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
 
 namespace qianzou::ui {
 class HunYinQiPanel final : public EditorPanel, private juce::Timer {

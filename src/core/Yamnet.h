@@ -1,5 +1,6 @@
 #pragma once
 #include "Core.h"
+#include <functional>
 #include <span>
 namespace qianzou {
 struct Activation {

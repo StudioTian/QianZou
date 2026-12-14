@@ -1,5 +1,13 @@
 #include "HunYinQiPanel.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <future>
+#include <map>
+#include <mutex>
 #include <numbers>
+#include <set>
 #include "core/RenderMedia.h"
 namespace qianzou::ui {
 namespace {

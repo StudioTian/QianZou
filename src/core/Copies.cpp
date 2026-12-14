@@ -1,5 +1,8 @@
 #include "XiaoGuoQiChuanJie.h"
 #include "HunYinQi.h"
+#include <algorithm>
+#include <cmath>
+#include <map>
 #include <numbers>
 #include <set>
 namespace qianzou {

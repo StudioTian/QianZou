@@ -1,7 +1,11 @@
 #include "core/TiaoPingQi.h"
 #include "core/RenderMedia.h"
+#include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <map>
 #include <numbers>
+#include <optional>
 #include <random>
 using namespace qianzou;
 int projectTests(const File&,const Session&,Review,const Settings&);

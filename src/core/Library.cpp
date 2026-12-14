@@ -1,7 +1,9 @@
 #include "Core.h"
 #include "SessionLibrary.h"
 #include "Platform.h"
+#include <algorithm>
 #include <filesystem>
+#include <map>
 #include <set>
 
 namespace qianzou {

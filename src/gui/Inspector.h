@@ -2,6 +2,10 @@
 #include "Style.h"
 #include "PlanControls.h"
 #include "OriginalPlayer.h"
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <map>
 #include <optional>
 
 namespace qianzou::ui {

@@ -1,10 +1,14 @@
 #include "DengHuaQi.h"
 #include "Core.h"
 #include "HunYinQi.h"
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <deque>
 #include <bit>
 #include <complex>
+#include <map>
 #include <numeric>
 #include <numbers>
 

@@ -1,4 +1,9 @@
 #include "HunYinQiPanel.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <future>
 namespace qianzou::ui {
 namespace {
 bool ready(auto &f) { return f.valid() && f.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }

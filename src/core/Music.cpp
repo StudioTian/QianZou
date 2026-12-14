@@ -1,7 +1,11 @@
 #include "Music.h"
 #include "SessionLibrary.h"
 #include "RenderMedia.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <complex>
+#include <map>
 #include <numbers>
 #include <numeric>
 #include <set>

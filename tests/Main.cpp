@@ -11,11 +11,16 @@
 #include "gui/ConsoleApp.h"
 #include "TestDiagnostics.h"
 #include "../tools/SnapshotSession.h"
+#include <algorithm>
+#include <array>
 #include <barrier>
 #include <clocale>
+#include <cmath>
 #include <csignal>
+#include <functional>
 #include <future>
 #include <iostream>
+#include <map>
 #include <numbers>
 #include <random>
 #include <stdexcept>

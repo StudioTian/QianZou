@@ -4,6 +4,9 @@
 #include "core/XiaoGuoQiChuanJie.h"
 #include "core/DengHuaQi.h"
 #include "core/TiaoPingQi.h"
+#include <algorithm>
+#include <cmath>
+#include <functional>
 
 namespace qianzou::ui {
 inline String processKey(int id) {

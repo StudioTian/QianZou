@@ -7,9 +7,17 @@
 #include "HunYinQi.h"
 #include "RenderJobs.h"
 #include "SessionLibrary.h"
+#include <algorithm>
 #include <bit>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <numeric>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace qianzou {
 var clipListData(const std::vector<Clip> &clips) {

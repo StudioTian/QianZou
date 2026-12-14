@@ -3,9 +3,17 @@
 #include "core/RenderJobs.h"
 #include "core/XiaoGuoQiChuanJie.h"
 #include "../tools/SnapshotSession.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <numbers>
 #include <numeric>
+#include <thread>
 
 using namespace qianzou;
 namespace {
