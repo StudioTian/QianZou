@@ -230,9 +230,17 @@ int soundTests(const File &dir) {
                "installed classifier does not extract audio when opening a session");
         AnalysisJob job(opened.session, settings, {});
         while (!job.progress().done) juce::Thread::sleep(10);
+        expect(job.progress().error.isEmpty(), "Analyze failed: " + job.progress().error);
         auto warm = ui::openCached(opened.session, settings);
-        expect(job.progress().error.isEmpty() && warm.pending == 0 && warm.data.at("One.wav")["heard"].size() > 0,
-               "Analyze extracts, classifies and measures, then opening recalls the cached votes");
+        for (String name : {"One.wav", "Two.wav"}) {
+            expect(job.measurements.count(name) && job.measurements.at(name)["heard"].size() > 0,
+                   "Analyze did not measure and classify " + name);
+            expect(warm.data.count(name) && juce::JSON::toString(warm.data.at(name)["heard"]) ==
+                                               juce::JSON::toString(job.measurements.at(name)["heard"]),
+                   "Reopening analyzed archive did not recall classifier votes for " + name);
+        }
+        expect(warm.pending == 0, "Reopening analyzed archive left " + String(warm.pending) +
+                                  " tracks pending after recalling both sets of votes. " + warm.session.error);
         auto soundFile = settings.cache.getChildFile("analysis").getChildFile(
             fileId(opened.session.trackRoot.getChildFile("One.wav")) + ".sound.json");
         expect(soundFile.deleteFile() && ui::openCached(opened.session, settings).pending == 1 && !soundFile.exists(),

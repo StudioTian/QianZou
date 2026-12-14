@@ -853,8 +853,13 @@ class SnapshotCapture {
             pages->release(slot);
             ++missing;
         }
+        auto resident = pages->read(1);
+        auto *playback = pages->acquire(1, slot, false);
+        pages->release(slot);
+        require(resident.get() == playback, "offline read duplicated a resident playback page");
         pages->refresh();
         auto refreshing = started.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+        auto revised = pages->read(1);
         pages->acquire(1, slot);
         pages->release(slot);
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -866,6 +871,7 @@ class SnapshotCapture {
             if (!loaded) juce::Thread::sleep(1);
         } while (!loaded && std::chrono::steady_clock::now() < deadline);
         slow->resume.set_value();
+        require(revised != resident, "offline read reused a playback page from before the refresh");
         require(refreshing && loaded && !slow->timedOut, "a slow processed-page refresh starved playback read-ahead");
     }
 #if JUCE_MAC || JUCE_LINUX
@@ -1463,7 +1469,7 @@ int mixerStressChecks(const File &root, String only) {
             rows.add(row);
         }
         put(manifest, "outputs", rows);
-        size_t resident = 0;
+        size_t resident = 0, primedBytes = 0;
         prepareCuHunSection(s.session.source, manifest,
                             [&](auto section) {
                                 resident = 0;
@@ -1473,9 +1479,21 @@ int mixerStressChecks(const File &root, String only) {
                                     for (auto &stem : b->stems)
                                         for (auto &ch : stem.after)
                                             resident += ch.capacity() * sizeof(double);
+                                if (primedBytes == 0) {
+                                    for (size_t i = 0; i * section->pages->pageFrames < section->ready; ++i) {
+                                        int pin;
+                                        auto *page = section->pages->acquire(i, pin, false);
+                                        if (!page) break;
+                                        for (const auto &stem : page->stems)
+                                            for (const auto &ch : stem.after) primedBytes += ch.capacity() * sizeof(double);
+                                        section->pages->release(pin);
+                                    }
+                                }
                             },
                             {}, {});
         require(resident <= (32u << 20), "rendered section retains the whole song in its block list");
+        require(primedBytes == 128u * 2 * 16000 * sizeof(double),
+                "rendered playback must prime two seconds of samples for the 128 mono routes");
     });
     run("dry first", [&] {
         HunYinQiDesk desk(s.review, {});

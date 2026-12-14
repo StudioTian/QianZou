@@ -256,6 +256,11 @@ std::shared_ptr<const HunYinQiBlock> MixerPages::firstBlock() const { return dat
 void MixerPages::refresh() { ++data->revision; }
 bool MixerPages::failed() const { return data->failed; }
 std::shared_ptr<const HunYinQiBlock> MixerPages::read(size_t index) const {
+    {
+        std::lock_guard lock(data->writers);
+        auto *slot = data->window[index % data->window.size()].load();
+        if (slot && slot->index == index && slot->revision == data->revision.load()) return slot->block;
+    }
     return data->read(index);
 }
 const HunYinQiBlock *MixerPages::acquire(size_t index, int &pinned, bool prefetch) noexcept {

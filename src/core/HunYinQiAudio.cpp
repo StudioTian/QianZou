@@ -83,7 +83,9 @@ void budget(uint64_t wanted, const Cancel &cancel) {
 
 size_t pageSize(size_t lanes, int rate) {
     auto n = (48u << 20) / (std::max<size_t>(1, lanes) * sizeof(double));
-    return std::clamp<size_t>(n / 512 * 512, 512, rate);
+    // If four one-second pages exceed the byte budget, fit them into the two-second startup window.
+    size_t maxFrames = size_t(rate) > n / 4 ? (rate + 1) / 2 : rate;
+    return std::clamp<size_t>(n / 512 * 512, 512, maxFrames);
 }
 String sha(const String &s) { return juce::SHA256(s.toRawUTF8(), s.getNumBytesAsUTF8()).toHexString(); }
 struct Leases {
@@ -857,7 +859,7 @@ void prepareCuHunSection(const File &root, const var &manifest, const SectionUpd
     for (size_t pos = 0; pos < size_t(length);) {
         checkCancel(cancel);
         auto n = std::min(size_t(length) - pos, stream ? section->pages->pageFrames : size_t(pos ? 4 : 2) * rate);
-        auto block = read(pos, n);
+        auto block = stream ? section->pages->read(pos / section->pages->pageFrames) : read(pos, n);
         Audio sum(2, std::vector<double>(n));
         for (auto &stem : block->stems)
             for (size_t i = 0; i < n; ++i) {

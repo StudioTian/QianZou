@@ -259,6 +259,16 @@ void parallelCacheWrites(const File& root) {
     bool complete = true;
     for (auto& job : jobs) complete &= job.get();
     require(complete, "Every parallel writer publishes its JSON in a fresh analysis cache");
+#if JUCE_WINDOWS
+    const int nameLength = 250 - root.getFullPathName().length() - 1;
+#else
+    constexpr int nameLength = 250;
+#endif
+    auto longFile = root.getChildFile(String::repeatedString("a", nameLength - 5) + ".json");
+    auto entry = object();
+    put(entry, "track", 123);
+    require(saveJson(longFile, entry) && juce::JSON::parse(longFile)["track"] == var(123),
+            "Atomic cache write near the filesystem path limit");
 }
 void analysisTests(const File &root) {
     Settings s = Settings::load(root.getChildFile("prefs"));

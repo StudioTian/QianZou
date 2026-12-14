@@ -31,8 +31,15 @@ static bool writeText(const File &file, const String &text) {
     std::error_code error;
     std::filesystem::create_directories(std::filesystem::u8path(file.getParentDirectory().getFullPathName().toStdString()), error);
     if (error) return false;
-    juce::TemporaryFile temp(file);
-    return temp.getFile().replaceWithText(text, false, false, "\n") && temp.overwriteTargetFileWithTemporary();
+    // Two SHA-256 cache keys can already put the destination close to MAX_PATH.
+    juce::TemporaryFile temp(file, file.getSiblingFile(juce::Uuid().toString() + ".tmp"));
+    {
+        auto out = temp.getFile().createOutputStream();
+        if (!out || !out->writeText(text, false, false, "\n")) return false;
+        out->flush();
+        if (out->getStatus().failed()) return false;
+    }
+    return temp.overwriteTargetFileWithTemporary();
 }
 bool saveJson(const File &file, const var &value) { return writeText(file, juce::JSON::toString(value, true)); }
 static String scalar(String value) {
