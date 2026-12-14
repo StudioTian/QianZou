@@ -902,6 +902,7 @@ std::vector<double> songOverview(const Session &s, const Review &r, const Cancel
         }
     int64_t frames = std::llround(duration * rate);
     std::vector<double> peaks(1024);
+    juce::AudioBuffer<float> block;
     constexpr int window = 262144;
     for (int64_t start = 0; start < frames; start += window) {
         int length = (int)std::min<int64_t>(window, frames - start);
@@ -917,12 +918,16 @@ std::vector<double> songOverview(const Session &s, const Review &r, const Cancel
                 auto first = (int64_t)offset;
                 if (first >= reader->lengthInSamples) break;
                 double frac = offset - first;
-                int needed = 2 + (int)std::floor(frac + (n - 1) * ratio);
+                int needed = ratio == 1. ? n : 2 + (int)std::floor(frac + (n - 1) * ratio);
                 int channels = std::min(2, (int)reader->numChannels);
-                juce::AudioBuffer<float> block(channels, needed);
+                block.setSize(channels, needed, false, false, true);
                 require(reader->read(&block, 0, needed, first, true, true), "Cannot read song overview");
                 for (int c = 0; c < 2; ++c) {
                     auto *samples = block.getReadPointer(std::min(c, channels - 1));
+                    if (ratio == 1.) {
+                        for (int j = 0; j < n; ++j) sum[c][pos + j] += samples[j];
+                        continue;
+                    }
                     for (int j = 0; j < n; ++j) {
                         double at = frac + j * ratio;
                         int i = (int)at;
@@ -1216,9 +1221,12 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
     juce::ThreadPool pool(juce::ThreadPoolOptions{}.withThreadName("Mixer DSP")
                               .withNumberOfThreads(std::max(1, workers))
                               .withDesiredThreadPriority(juce::Thread::Priority::low));
+    const bool hasReference = sources->reference != File{};
+    std::atomic<bool> referencePending{hasReference && streamed && section->processed.empty() &&
+                                       workers > 0 && groups.size() >= size_t(workers)};
     MixerJobs jobs(pool);
     section->dspWorkers = pool.getNumThreads();
-    if (sources->reference != File{}) jobs.add(alignReference);
+    if (hasReference && !referencePending) jobs.add(alignReference);
     for (int i = 0; i < workers; ++i)
         jobs.add([&] {
             lowerPriority();
@@ -1269,6 +1277,8 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                         inUse -= chosen->work;
                     }
                     scheduler.released.notify_all();
+                    // A full reference scan can occupy the only available DSP worker.
+                    if (referencePending.exchange(false)) alignReference();
                 }
             } catch (...) {
                 {

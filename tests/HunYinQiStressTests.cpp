@@ -460,6 +460,27 @@ class SnapshotCapture {
         require(sameDecision(panel->stateForSave()["hunYinQi"], panel->desk.save()),
                 "a subsequent persisted edit failed to capture the current mute");
     }
+    static void savedStretchOverview(const File &root, Style &style) {
+        TinySession s(root.getChildFile("saved-overview"), 2, 6 * 16000);
+        auto state = s.state.clone();
+        auto saved = object();
+        put(saved, "start", .125);
+        put(saved, "length", 4.);
+        put(state, "hunYinQi", saved);
+        HunYinQiPanel panel({style, s.session, s.review, s.prefs, state});
+        panel.stopTimer();
+        const auto stretch = panel.desk.stretch;
+        require(!panel.overviewWork.valid(), "saved stretch started a full-song scan before playback preparation");
+        panel.timerCallback();
+        panel.preparation.get();
+        panel.timerCallback();
+        require(panel.section && panel.overviewWork.valid(), "saved stretch never scheduled its song overview");
+        panel.overviewWork.wait();
+        panel.timerCallback();
+        require(panel.desk.overview == songOverview(s.session, s.review) &&
+                    panel.desk.stretch.start == stretch.start && panel.desk.stretch.length == stretch.length,
+                "the signed overview changed the recalled stretch");
+    }
     static void idleRepaint(TinySession &s, Style &style) {
         struct PaintCount final : juce::CachedComponentImage {
             int requests = 0;
@@ -1038,6 +1059,7 @@ int mixerStressChecks(const File &root, String only) {
     });
     run("channel controls", [&] { SnapshotCapture::channelControls(s, style); });
     run("idle repaint", [&] { SnapshotCapture::idleRepaint(s, style); });
+    run("saved stretch overview", [&] { SnapshotCapture::savedStretchOverview(root, style); });
     run("page reader policy", [] {
         using Priority = juce::Thread::Priority;
         for (auto priority : {Priority::high, Priority::normal}) {
@@ -1157,6 +1179,18 @@ int mixerStressChecks(const File &root, String only) {
         require(reference && processed == 3 && section->dspWorkers == 2 && workers.size() <= 2,
                 "three CPUs must share two workers between DSP and reference alignment");
         require(section->pages->requestedStartupFrames == 2u * section->rate, "Mixer did not request two startup seconds");
+    });
+    run("wet playback before reference scan", [&] {
+        TinySession song(root.getChildFile("reference-startup"), 2);
+        HunYinQiDesk desk(song.review, {});
+        desk.reference = song.session.trackRoot.getChildFile(song.session.tracks[0]).getFullPathName();
+        bool wetBeforeReference = false;
+        auto section = prepareSection(song.session, song.review, desk, song.prefs, 16000, {0, .512},
+            [&](auto part) {
+                wetBeforeReference |= !part->processed.empty() && part->referenceInfo.isEmpty();
+            }, {}, {}, {}, true, {}, 2);
+        require(wetBeforeReference && section->referenceInfo.isNotEmpty(),
+                "reference alignment held the only DSP worker ahead of the first wet route");
     });
     run("silent tail visits", [&] { SnapshotCapture::silentTail(root); });
     run("interpolated boundary", [&] { SnapshotCapture::boundary(s); });

@@ -101,7 +101,8 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
         return result;
     }
     std::future<std::vector<double>> overviewWork;
-    bool needsProposal = false;
+    bool needsProposal = false, overviewDeferred = false;
+    void startOverview();
     std::future<void> preparation;
     unsigned launched = 0, published = 0;
     int reportedChannels = 0;

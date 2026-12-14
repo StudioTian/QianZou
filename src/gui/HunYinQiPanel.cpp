@@ -802,9 +802,8 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind, Ask prompt)
     };
     showFile.setVisible(false);
     needsProposal = !cuHun && !ctx.state["hunYinQi"].hasProperty("length");
-    if(!cuHun)overviewWork = background([jobs = jobs, r = review, s = ctx.session] {
-        return songOverview(s, r, [&jobs] { return jobs->stopping.load(); });
-    });
+    overviewDeferred = !cuHun && !needsProposal;
+    if (needsProposal) startOverview();
     addChildComponent(progressDot);
     addAndMakeVisible(openingBar);
     openingBar.setName(TRANS("Preparing the mixer"));
@@ -1210,6 +1209,12 @@ bool HunYinQiPanel::Jobs::take(unsigned version, std::shared_ptr<const HunYinQiS
     pendingVersion.reset();
     return true;
 }
+void HunYinQiPanel::startOverview() {
+    overviewDeferred = false;
+    overviewWork = background([jobs = jobs, r = review, s = ctx.session] {
+        return songOverview(s, r, [&jobs] { return jobs->stopping.load(); });
+    });
+}
 void HunYinQiPanel::startPrepare() {
     auto version = generation.load();
     launched = version;
@@ -1346,6 +1351,9 @@ void HunYinQiPanel::timerCallback() {
     }
     if (!preparation.valid() && launched != generation && !(initial && needsProposal && overviewWork.valid()))
         startPrepare();
+    // A saved stretch can start playback without a full-song scan.
+    if (overviewDeferred && (!preparation.valid() || (section && !section->processed.empty())))
+        startOverview();
     openingFraction = prepared > 0 && !desk.channels.empty() ? std::min(.99, double(prepared) / desk.channels.size()) : -1.;
     openingBar.setVisible(initial);
     cancel.setVisible(initial);
