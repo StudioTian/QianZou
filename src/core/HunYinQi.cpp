@@ -1,4 +1,8 @@
 #include "HunYinQi.h"
+#include <cstddef>
+#include <iterator>
+#include <utility>
+#include <vector>
 #include "XiaoGuoQiChuanJie.h"
 #include <algorithm>
 #include <cmath>
@@ -145,6 +149,7 @@ HunYinQiDesk::HunYinQiDesk(const Review &r, const var &saved, double tempo) : bp
             continue;
         auto &c = channels.emplace_back();
         c.id = t.name;
+        c.output = t.output;
         c.type = t.classification.label();
         c.family = types()[t.classification.type].family;
         c.tape = t.output.isEmpty() ? cleanName(t.name) : t.output;

@@ -1,10 +1,16 @@
 #include "Core.h"
+#include <cstddef>
 #include "SessionLibrary.h"
 #include "Platform.h"
+#include "Tar.h"
 #include <algorithm>
 #include <filesystem>
 #include <map>
 #include <set>
+#include <memory>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 namespace qianzou {
 String fileId(const File &f) {
@@ -100,7 +106,12 @@ Settings Settings::load(File dir) {
                 s.mp3Kbps = n;
             if (key == "lame")
                 path(s.lame);
-        } else if (section == "fixes" && key == "hum_method")
+        } else if (section == "render" && key == "dc_mode" &&
+                   StringArray{"auto", "mean", "filter", "off"}.contains(val))
+            s.dcMode = val;
+        else if (section == "fixes" && key == "hpf_order" && StringArray{"1", "2", "4"}.contains(val))
+            s.hpfOrder = val.getIntValue();
+        else if (section == "fixes" && key == "hum_method")
             s.humMethod = val.equalsIgnoreCase("notch") ? "notch" : "subtract";
         else if (section == "fixes" && key == "gain_max_boost_db")
             s.maxBoost = std::clamp(val.getDoubleValue(), 0., 60.);
@@ -128,9 +139,9 @@ Settings Settings::load(File dir) {
 bool Settings::save() const {
     auto quote = [](String v) { return juce::JSON::toString(var(v), true); };
     auto file = home.getChildFile("settings.yaml");
-    String other, libraryExtras, fixExtras, mixExtras, section;
+    String other, libraryExtras, fixExtras, renderExtras, mixExtras, section;
     const StringArray known{"cache_dir",    "ui_theme", "last_library", "last_session", "table_columns",
-                            "ui_language", "instrument_colors", "show_summary", "library",  "user_aliases", "fixes",        "hunYinQi"};
+                            "ui_language", "instrument_colors", "show_summary", "library", "user_aliases", "fixes", "render", "hunYinQi"};
     for (auto raw : StringArray::fromLines(file.loadFileAsString())) {
         auto line = stripComment(raw).trim();
         if (line.isEmpty()) continue;
@@ -143,7 +154,9 @@ bool Settings::save() const {
             mixExtras += raw + "\n";
         else if (section == "library" && raw.startsWithChar(' ') && key != "max_depth" && key != "seven_zip_path")
             libraryExtras += raw + "\n";
-        else if (section == "fixes" && raw.startsWithChar(' ') && key != "hum_method" &&
+        else if (section == "render" && raw.startsWithChar(' ') && key != "dc_mode")
+            renderExtras += raw + "\n";
+        else if (section == "fixes" && raw.startsWithChar(' ') && key != "hum_method" && key != "hpf_order" &&
                  key != "gain_max_boost_db")
             fixExtras += raw + "\n";
     }
@@ -154,7 +167,8 @@ bool Settings::save() const {
         "\nshow_summary: " + (summary ? "true" : "false") + "\nlibrary:\n  max_depth: " + String(maxDepth) +
         "\n  seven_zip_path: " + (sevenZip == File{} ? String("null") : quote(sevenZip.getFullPathName())) + "\n" +
         libraryExtras + "fixes:\n  hum_method: " + humMethod + "\n  gain_max_boost_db: " + String(maxBoost) +
-        "\n" + fixExtras + "user_aliases:\n";
+        "\n  hpf_order: " + String(hpfOrder) + "\n" + fixExtras + "render:\n  dc_mode: " + dcMode +
+        "\n" + renderExtras + "user_aliases:\n";
     for (const auto &[alias, type] : aliases)
         text += "  " + quote(alias) + ": " + quote(type) + "\n";
     text+="instrument_colors:\n";
@@ -201,20 +215,32 @@ struct Member {
     String name;
     juce::int64 size;
     int index;
+    juce::int64 offset;
 };
-juce::Result members(const File &file, const Settings &settings, std::vector<Member> &result) {
+juce::Result members(const File &file, const Settings &settings, std::vector<Member> &result, const Cancel &cancel) {
     using juce::Result;
     std::set<String> seen;
-    auto add = [&](String name, juce::int64 size, int index, bool link) {
+    auto add = [&](String name, juce::int64 size, int index, bool link, juce::int64 offset = 0) {
         name = name.replaceCharacter('\\', '/');
         if (!audio(name) && !note(name)) return true;
         if (link || !safeName(name) || size < 0 || !seen.insert(name.toLowerCase()).second) return false;
-        result.push_back({name, size, index});
+        result.push_back({name, size, index, offset});
         return true;
     };
+    if (isTar(file))
+        return listTar(file, [&](String name, juce::int64 size, juce::int64 offset, bool link) {
+            return add(name, size, -1, link, offset);
+        }, cancel);
     if (file.hasFileExtension("zip")) {
         juce::ZipFile zip(file);
-        if (!zip.getNumEntries()) return Result::fail("Empty or unreadable ZIP directory");
+        if (!zip.getNumEntries()) {
+            juce::FileInputStream in(file);
+            // An empty ZIP consists of its end-of-central-directory record and optional comment.
+            if (in.openedOk() && in.readInt() == 0x06054b50 && in.readInt64() == 0 && in.readInt64() == 0 &&
+                in.getTotalLength() == 22 + static_cast<unsigned short>(in.readShort()))
+                return Result::ok();
+            return Result::fail("Empty or unreadable ZIP directory");
+        }
         for (int i = 0; i < zip.getNumEntries(); ++i) {
             auto e = zip.getEntry(i);
             if (!add(e->filename, e->uncompressedSize, i, e->isSymbolicLink))
@@ -267,15 +293,14 @@ void rememberMeasurements(const Session &session, const Settings &settings) {
     if (!prior.isObject() || prior.getDynamicObject()->getProperties().size() != members.getDynamicObject()->getProperties().size())
         saveJson(file, members);
 }
-Session archiveSession(const File &file, const Settings &s) {
+Session archiveSession(const File &file, const Settings &s, const Cancel &cancel) {
     Session session{file, true};
     session.trackRoot = extractionRoot(file, s);
     std::vector<Member> files;
-    auto status = members(file, s, files);
+    auto status = members(file, s, files, cancel);
     for (const auto &entry : files)
         record(session, entry.name);
     session.error = status.getErrorMessage();
-    if (status.wasOk() && session.tracks.isEmpty()) session.error = "Archive contains no supported audio";
     session.tracks.sortNatural();
     return session;
 }
@@ -288,9 +313,10 @@ void visit(const File &dir, int depth, const Settings &s, const Cancel &cancel, 
         if (child.isSymbolicLink()) continue;
         if (child.isDirectory()) {
             if (depth < s.maxDepth) visit(child, depth + 1, s, cancel, sessions);
-        } else if (child.hasFileExtension("zip;7z;rar"))
-            sessions.push_back(archiveSession(child, s));
-        else
+        } else if (child.hasFileExtension("zip;7z;rar") || isTar(child)) {
+            auto session = archiveSession(child, s, cancel);
+            if (session.tracks.size() >= 2 || session.error.isNotEmpty()) sessions.push_back(std::move(session));
+        } else
             record(folder, child.getFileName());
     }
     if (folder.tracks.size() >= 2) {
@@ -333,9 +359,12 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
         auto root = extractionRoot(session.source, settings);
         session.trackRoot = root;
         std::vector<Member> list;
-        auto r = members(session.source, settings, list);
+        auto r = members(session.source, settings, list, cancel);
         if (r.failed()) return r;
+        if (std::count_if(list.begin(), list.end(), [](const Member &m) { return audio(m.name); }) < 2)
+            return Result::fail("A session needs two or more audio files");
         std::unique_ptr<juce::ZipFile> zip;
+        std::unique_ptr<juce::InputStream> tar;
         if (session.source.hasFileExtension("zip")) zip = std::make_unique<juce::ZipFile>(session.source);
         auto extract = [&](const Member &m) -> Result {
             if (cancel && cancel()) return Result::fail("Cancelled");
@@ -358,6 +387,10 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
             if (zip) {
                 input.reset(zip->createStreamForEntry(m.index));
                 if (!input) return Result::fail("Cannot read " + m.name);
+            } else if (isTar(session.source)) {
+                if (!tar) tar = openTar(session.source);
+                if (!tar) return Result::fail("Cannot read TAR archive");
+                input = std::make_unique<juce::SubregionStream>(tar.get(), m.offset, m.size, false);
             } else if (!proc.start({sevenZip(settings).getFullPathName(), "x", "-so", "-spd", "-p-", "--",
                                     session.source.getFullPathName(), m.name},
                                    juce::ChildProcess::wantStdOut))
@@ -366,7 +399,7 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
             char buffer[65536];
             for (;;) {
                 if (cancel && cancel()) {
-                    if (!zip) proc.kill();
+                    if (!input) proc.kill();
                     return Result::fail("Cancelled");
                 }
                 auto count =
@@ -374,7 +407,7 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
                 if (count <= 0) break;
                 written += count;
                 if (written > m.size || !out->write(buffer, (size_t)count)) {
-                    if (!zip) proc.kill();
+                    if (!input) proc.kill();
                     return Result::fail("Invalid member size or cache write failed: " + m.name);
                 }
             }
@@ -382,7 +415,7 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
             auto status = out->getStatus();
             out.reset();
             if (status.failed() || written != m.size ||
-                (!zip && (!proc.waitForProcessToFinish(5000) || proc.getExitCode() != 0)) ||
+                (!input && (!proc.waitForProcessToFinish(5000) || proc.getExitCode() != 0)) ||
                 !temp.overwriteTargetFileWithTemporary())
                 return Result::fail("Incomplete extraction: " + m.name);
             return Result::ok();
@@ -403,7 +436,7 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
             if (!file.isSymbolicLink()) record(session, file.getFileName());
     }
     session.tracks.sortNatural();
-    if (session.tracks.isEmpty()) return Result::fail("Session contains no supported audio");
+    if (session.tracks.size() < 2) return Result::fail("A session needs two or more audio files");
     if (pendingExtraction) return Result::ok();
     rememberMeasurements(session, settings);
     juce::AudioFormatManager formats;

@@ -6,10 +6,15 @@
 #include "../tools/DrumFixture.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <numbers>
 #include <numeric>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
 using namespace qianzou;
 namespace qianzou {
@@ -175,7 +180,7 @@ int m10Tests(const File &root) {
     put(pair.plan, "joinPlan", right);
     auto joined = prepareAudio(drum.session, pair, fixture::CloseDrums::rate, prefs).audio;
     check(joined.size() == 2 && joined[0] == joined[1],
-          "both microphones follow their Bleed reduction plan before stereo join");
+          "both channels of the stereo pair follow their microphone's bleed reduction plan");
     auto peakForGuides = [&](int count) {
         auto multiple = pair;
         multiple.plan = right.clone();

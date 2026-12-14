@@ -1,4 +1,11 @@
 #include "RenderMedia.h"
+#include <cstddef>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <system_error>
+#include <utility>
+#include <vector>
 #include "TiaoPingQi.h"
 #include "HunYinQi.h"
 #include "HunYinQiReaders.h"
@@ -643,10 +650,14 @@ HunYinQiDesk cuHunDesk(const Review &r, const var &manifest, const var &saved) {
     desk.started = true;
     desk.reference.clear();
     desk.parts.clear();
+    desk.grid = beatGrid(manifest["projectMusic"]);
+    desk.bpm = desk.grid.bpm;
+    desk.renderLeadIn = manifest["gridLeadInSeconds"];
+    desk.grid.downbeat += desk.renderLeadIn;
     auto parts = manifest["markers"];
     for (int i = 0; i < parts.size(); ++i)
         desk.parts.push_back(
-            {(double)parts[i]["at"] + (double)manifest["gridLeadInSeconds"], parts[i]["name"].toString()});
+            {(double)parts[i]["at"] + desk.renderLeadIn, parts[i]["name"].toString(), parts[i]["id"].toString()});
     desk.stretch = {0, desk.duration};
     return desk;
 }
@@ -657,11 +668,45 @@ var cuHunState(const HunYinQiDesk &desk) {
         put(e, "db", c.db);
         put(e, "pan", c.pan);
         put(e, "mute", c.mute);
+        put(e, "output", c.output);
         put(channels, c.id, e);
     }
     put(state, "master", desk.master);
     put(state, "channels", channels);
+    juce::Array<var> parts;
+    for (const auto &part : desk.parts) {
+        auto row = object();
+        put(row, "at", part.at - desk.renderLeadIn);
+        put(row, "name", part.name);
+        if (part.id.isNotEmpty()) put(row, "id", part.id);
+        parts.add(row);
+    }
+    put(state, "parts", parts);
     return state;
+}
+bool cuHunLevelsChanged(const var &before, const var &after) {
+    if (double(before["master"]) != double(after["master"])) return true;
+    if (auto *channels = after["channels"].getDynamicObject())
+        for (auto &p : channels->getProperties()) {
+            auto prior = before["channels"][p.name];
+            for (auto key : {"db", "pan", "mute"})
+                if (double(prior[key]) != double(p.value[key])) return true;
+        }
+    return false;
+}
+String renameCuHunChannel(HunYinQiDesk &desk, int index, String requested) {
+    auto &channel = desk.channels.at(size_t(index));
+    if (channel.output == requested) return requested;
+    String base = safeName(requested), name = base;
+    for (int suffix = 2; std::any_of(desk.channels.begin(), desk.channels.end(), [&](const auto &other) {
+             return &other != &channel && other.output.equalsIgnoreCase(name);
+         }); ++suffix)
+    {
+        auto ending = "_" + String(suffix);
+        name = base.substring(0, 140 - ending.length()) + ending;
+    }
+    channel.tape = channel.output = name;
+    return name;
 }
 void prepareCuHunSection(const File &root, const var &manifest, const SectionUpdate &publish, const Cancel &cancel,
                          std::function<void(bool)> notice, String referenceChoice, const Settings *prefs) {
@@ -991,7 +1036,8 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                            std::max(1., rate / std::max(1., double(t.data["rate"]))));
     }
     auto signature = [&](const Group &group) {
-        String dep = "mix-f32-v5|" + String(rate) + "|" + prefs.humMethod + "|" + String(prefs.maxBoost) + "|" +
+        String dep = "mix-f32-v6|" + String(rate) + "|" + prefs.dcMode + "|" + String(prefs.hpfOrder) + "|" +
+                     prefs.humMethod + "|" + String(prefs.maxBoost) + "|" +
                      fileId(s.source);
         for (auto *m : group.inputs) {
             auto f = s.trackRoot.getChildFile(m->sourceName());

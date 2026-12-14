@@ -1,11 +1,16 @@
 #pragma once
 #include "PlanControls.h"
+#include <functional>
+#include <memory>
+#include <utility>
 #include <future>
 
 namespace qianzou::ui {
 enum class Page { xiaoGuoQiChuanJie, plugins, presets, quChuJingYin, names, render, hunYinQi, notes, duiQi,dengHuaQi,xiaoFengQi,tiaoPingQi,cuHun };
 inline Page detailPage(const String& k){return k=="xiaoGuoQiChuanJie"?Page::xiaoGuoQiChuanJie:k=="tiaoPingQi"?Page::tiaoPingQi:k=="quChuJingYin"?Page::quChuJingYin:k=="duiQi"?Page::duiQi:k=="xiaoFengQi"?Page::xiaoFengQi:Page::dengHuaQi;}
 String pageTitle(Page);
+std::unique_ptr<juce::Component> makeRenderProgress(std::function<std::pair<double, String>()> read,
+    std::function<void()> cancel, std::function<void()> folder, std::function<void()> rough);
 void paintWave(Graphics&, Rectangle<int>, const var&, Style&, double start = 0, double end = 1, bool db = false);
 struct EditorContext {
     Style &style;
@@ -27,6 +32,7 @@ class EditorPanel : public juce::Component {
     EditorPanel(EditorContext, Page);
     bool dirty() const;
     bool save();
+    virtual void saveAndClose();
     virtual bool preparing() const { return false; }
     std::function<void()> dismiss;
     void paint(Graphics &) override;

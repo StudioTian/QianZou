@@ -1,5 +1,10 @@
 #pragma once
 #include "ResponsePlot.h"
+#include <memory>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <vector>
 #include "Editors.h"
 #include "HunYinQiPlayer.h"
 #include "AudioSnapshot.h"
@@ -14,8 +19,13 @@
 namespace qianzou::ui {
 class HunYinQiPanel final : public EditorPanel, private juce::Timer {
   public:
-    explicit HunYinQiPanel(EditorContext,Page = Page::hunYinQi);
+    using Ask = std::function<void(const juce::MessageBoxOptions &, std::function<void(int)>)>;
+    explicit HunYinQiPanel(EditorContext, Page = Page::hunYinQi,
+        Ask = [](const juce::MessageBoxOptions &box, std::function<void(int)> answer) {
+            juce::AlertWindow::showAsync(box, std::move(answer));
+        });
     bool apply() override;
+    void saveAndClose() override;
     ~HunYinQiPanel() override;
     bool preparing() const override { return initial; }
     bool filling() const;
@@ -34,6 +44,11 @@ class HunYinQiPanel final : public EditorPanel, private juce::Timer {
     bool cuHun=false; var manifest;
     std::future<std::tuple<var, Review, HunYinQiDesk>> renderedDesk;
     juce::TextButton sendDesk{"Send to DAW projects"};
+    juce::TextButton addMarker{"Add marker"};
+    var openedMix, diskManifest;
+    Ask ask;
+    void confirmCuHunSave(bool send, bool close);
+    bool saveRough(bool send);
     MonitorSettings monitor;
     HunYinQiPlayer player;
     Review review;

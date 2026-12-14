@@ -1,4 +1,9 @@
 #include "gui/Workbench.h"
+#include <cstddef>
+#include <initializer_list>
+#include <memory>
+#include <tuple>
+#include <utility>
 #include "../tools/SnapshotSession.h"
 #include <algorithm>
 #include <array>
@@ -107,6 +112,43 @@ int localeLayoutTests(const File& fixture) {
     collectionFontTest(fixture);
 #endif
     drawableFontTest();
+    {
+        int opened = 0, folders = 0, cancelled = 0;
+        auto progress = [&](double value) {
+            return makeRenderProgress([value] { return std::pair{value, String{}}; },
+                                      [&] { ++cancelled; }, [&] { ++folders; }, [&] { ++opened; });
+        };
+        auto button = [](juce::Component &panel, const String &text) -> juce::Button & {
+            for (auto *child : panel.getChildren())
+                if (auto *b = dynamic_cast<juce::Button *>(child); b && b->getButtonText() == text) return *b;
+            throw std::runtime_error("Missing render control " + text.toStdString());
+        };
+        auto pending = progress(.9);
+        expect(!button(*pending, "Rough mix").isVisible(), "Rough mix waits for completion");
+        button(*pending, "Cancel").onClick();
+        auto complete = progress(1);
+        expect(button(*complete, "Rough mix").isVisible(), "Rough mix offered on completion");
+        button(*complete, "Rough mix").onClick();
+        button(*complete, "Open output folder").onClick();
+        expect(opened == 1 && folders == 1 && cancelled == 1, "Render completion actions dispatch independently");
+        qianzou::ui::Style style;
+        auto state = object(), cfg = object(), options = object();
+        put(cfg, "destination", fixture.getFullPathName());
+        put(options, "render", cfg);
+        put(state, "sessionOptions", options);
+        EditorContext ctx{style, {}, {}, {}, state};
+        bool requested = true;
+        ctx.commit = [&](const var &, const var &edit) { ctx.state = edit.clone(); return true; };
+        ctx.render = [&](const RenderOptions &o) { requested = o.htmlReport; };
+        auto panel = makeEditor(ctx, Page::render);
+        panel->setSize(900, 710);
+        auto &html = button(*panel, "HTML report");
+        expect(html.isVisible() && html.getToggleState() && !html.getBounds().isEmpty(), "HTML report is visible and on by default");
+        html.setToggleState(false, juce::sendNotificationSync);
+        expect(panel->save() && !requested, "Render receives disabled HTML option");
+        auto reopened = makeEditor(ctx, Page::render);
+        expect(!button(*reopened, "HTML report").getToggleState(), "Render recalls HTML report preference");
+    }
     {
         qianzou::ui::Style style;
         style.apply("Ink");

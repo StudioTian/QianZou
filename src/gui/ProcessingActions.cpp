@@ -1,4 +1,7 @@
 #include "Workbench.h"
+#include <exception>
+#include <memory>
+#include <utility>
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -41,11 +44,13 @@ bool mergeChanges(const var &base, const var &edited, var &current) {
 class ProgressPanel final : public juce::Component, private juce::Timer {
   public:
     ProgressPanel(std::function<std::pair<double, String>()> fn, std::function<void()> stop,
-                  std::function<void()> open)
+                  std::function<void()> open, std::function<void()> rough)
         : read(std::move(fn)), bar(fraction) {
         addAndMakeVisible(bar);
         addAndMakeVisible(label);
         addAndMakeVisible(button);
+        addChildComponent(roughMix);
+        roughMix.onClick = std::move(rough);
         button.onClick = [this, stop, open] {
             if (fraction >= 1)
                 open();
@@ -54,12 +59,15 @@ class ProgressPanel final : public juce::Component, private juce::Timer {
         };
         setSize(480, 128);
         startTimerHz(12);
+        timerCallback();
     }
     void resized() override {
         auto a = getLocalBounds().reduced(14);
         label.setBounds(a.removeFromTop(25));
         bar.setBounds(a.removeFromTop(22));
-        button.setBounds(a.removeFromBottom(31).removeFromRight(145));
+        auto actions = a.removeFromBottom(31);
+        if (roughMix.isVisible()) roughMix.setBounds(actions.removeFromRight(145).reduced(2, 0));
+        button.setBounds(actions.removeFromRight(175).reduced(2, 0));
     }
 
   private:
@@ -68,6 +76,7 @@ class ProgressPanel final : public juce::Component, private juce::Timer {
     juce::ProgressBar bar;
     juce::Label label;
     juce::TextButton button{"Cancel"};
+    juce::TextButton roughMix{"Rough mix"};
     void timerCallback() override {
         auto [p, text] = read();
         fraction = std::clamp(p, 0., 1.);
@@ -75,11 +84,17 @@ class ProgressPanel final : public juce::Component, private juce::Timer {
         if (p >= 1 || p < 0) {
             button.setButtonText(p >= 1 ? "Open output folder" : "Cancelled");
             button.setEnabled(p >= 1);
+            roughMix.setVisible(p >= 1);
+            resized();
             stopTimer();
         }
     }
 };
 } // namespace
+std::unique_ptr<juce::Component> makeRenderProgress(std::function<std::pair<double, String>()> read,
+    std::function<void()> cancel, std::function<void()> folder, std::function<void()> rough) {
+    return std::make_unique<ProgressPanel>(std::move(read), std::move(cancel), std::move(folder), std::move(rough));
+}
 Workbench::StateWriter::StateWriter()
     : worker([this] {
           std::unique_lock lock(mutex);
@@ -326,9 +341,11 @@ void Workbench::startRender(const RenderOptions &opts) {
                    });
     auto self = SafePointer<Workbench>(this);
     juce::DialogWindow::LaunchOptions dlg;
-    dlg.content.setOwned(new ProgressPanel(
+    dlg.content.setOwned(makeRenderProgress(
         [self] {
-            return self ? std::pair{self->renderProgress.load(), self->message} : std::pair{-1., String("Closed")};
+            if (!self) return std::pair{-1., String("Closed")};
+            auto p = self->renderProgress.load();
+            return std::pair{self->exporting.valid() ? std::min(.999, p) : p, self->message};
         },
         [self] {
             if (self)
@@ -337,7 +354,14 @@ void Workbench::startRender(const RenderOptions &opts) {
         [self] {
             if (self && self->lastOutput.isDirectory())
                 self->lastOutput.startAsProcess();
-        }));
+        },
+        [self] {
+            if (self && self->lastOutput.isDirectory()) {
+                if (self->progressDialog) self->progressDialog->exitModalState(0);
+                self->player.stop();
+                self->showEditor(Page::cuHun);
+            }
+        }).release());
     dlg.content->setLookAndFeel(&style);
     dlg.dialogTitle = "Render progress";
     dlg.dialogBackgroundColour = style.panel;

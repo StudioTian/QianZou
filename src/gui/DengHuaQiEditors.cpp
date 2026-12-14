@@ -1,4 +1,13 @@
 #include "Editors.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <exception>
+#include <future>
+#include <memory>
+#include <utility>
 #include "ResponsePlot.h"
 #include "OriginalPlayer.h"
 
@@ -7,7 +16,7 @@ namespace {
 class DengHuaQiEditor final : public EditorPanel, private juce::Timer {
   public:
     DengHuaQiEditor(EditorContext c, Page p)
-        : EditorPanel(std::move(c), p), clipping(p == Page::xiaoFengQi), plot(ctx.style, clipping) {
+        : EditorPanel(std::move(c), p), clipping(p == Page::xiaoFengQi), plot(ctx.style, clipping, ctx.settings.hpfOrder) {
         for (auto *b : {&loop, &before, &after, &yinLiangPiPei, &play, &reset})
             addAndMakeVisible(b);
         if (clipping)

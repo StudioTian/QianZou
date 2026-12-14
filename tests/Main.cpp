@@ -1,4 +1,10 @@
 #include "core/Platform.h"
+#include <cstddef>
+#include <exception>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -17,6 +23,8 @@
 #include <clocale>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -285,6 +293,24 @@ void analysisTests(const File &root) {
     require(config.appendText("\nrender:\n  target_sample_rate: 96000\n") && s.save() &&
                 config.loadFileAsString().contains("  target_sample_rate: 96000"),
             "Keep unrelated settings");
+    {
+        auto folder = root.getChildFile("filter settings");
+        require(folder.createDirectory().wasOk(), "Create settings fixture");
+        auto configFile = folder.getChildFile("settings.yaml");
+        for (auto mode : {"auto", "mean", "filter", "off"}) {
+            for (int order : {1, 2, 4}) {
+                require(configFile.replaceWithText("render:\n  dc_mode: " + String(mode) +
+                             "\nfixes:\n  hpf_order: " + String(order)), "Write filter settings");
+                auto prefs = Settings::load(folder);
+                require(prefs.dcMode == mode && prefs.hpfOrder == order && prefs.save(), "Read filter settings");
+                prefs = Settings::load(folder);
+                require(prefs.dcMode == mode && prefs.hpfOrder == order, "Round trip filter settings");
+            }
+        }
+        require(configFile.replaceWithText("render:\n  dc_mode: invalid\nfixes:\n  hpf_order: 3"), "Invalid settings");
+        auto prefs = Settings::load(folder);
+        require(prefs.dcMode == "auto" && prefs.hpfOrder == 4, "Invalid settings use defaults");
+    }
     File folder = s.library.getChildFile("Session 01");
     require(folder.createDirectory().wasOk(), "Create synthetic session");
     constexpr double tau = 2 * std::numbers::pi;
@@ -395,24 +421,84 @@ void analysisTests(const File &root) {
     auto invalid = s.library.getChildFile("Unreadable.rar");
     require(invalid.replaceWithText("invalid archive"), "Archive fixture");
     s.sevenZip = root.getChildFile("missing-7z.exe");
-    auto scanZip = [&](const String &folderName, const String &member) {
+    auto scanZip = [&](const String &folderName, const String &member, bool second = true) {
         auto dir = root.getChildFile(folderName);
         require(dir.createDirectory().wasOk(), "Create ZIP fixture folder");
         juce::ZipFile::Builder zip;
         zip.addFile(sine, 5, member);
+        if (second) zip.addFile(reference, 1, "Reference.wav");
         auto stream = dir.getChildFile("Session.zip").createOutputStream();
         require(stream && zip.writeToStream(*stream, nullptr), "Build ZIP member name fixture");
         stream.reset();
         return scanLibrary(dir, s);
     };
     auto comp = scanZip("comp-folder", "Comp/Lead.wav");
-    require(comp.size() == 1 && comp[0].error.isEmpty() && comp[0].tracks.size() == 1, "Accept Comp/Lead.wav");
+    require(comp.size() == 1 && comp[0].error.isEmpty() && comp[0].tracks.contains("Comp/Lead.wav"), "Accept Comp/Lead.wav");
+    require(scanZip("one-file", "Only.wav", false).empty(), "One-file ZIP is not a session");
+    auto single = root.getChildFile("one-file");
+    require(sine.copyFileTo(single.getChildFile("One.wav")) && scanLibrary(single, s).empty(),
+            "One-file folder is not a session");
+    std::array<char,22> emptyZip{'P','K',5,6};
+    require(single.getChildFile("Empty.zip").replaceWithData(emptyZip.data(), emptyZip.size()) &&
+            scanLibrary(single, s).empty(), "An empty ZIP is not a session");
     auto com1 = scanZip("device-name", "COM1.wav");
     require(com1.size() == 1 && com1[0].error.isNotEmpty(), "Reject COM1.wav");
     auto lptx = scanZip("lpt-folder", "LPTx/Lead.wav");
-    require(lptx.size() == 1 && lptx[0].error.isEmpty() && lptx[0].tracks.size() == 1, "Accept LPTx/Lead.wav");
+    require(lptx.size() == 1 && lptx[0].error.isEmpty() && lptx[0].tracks.contains("LPTx/Lead.wav"), "Accept LPTx/Lead.wav");
     auto lpt1 = scanZip("lpt-device", "LPT1.wav");
     require(lpt1.size() == 1 && lpt1[0].error.isNotEmpty(), "Reject LPT1.wav");
+    {
+        auto dir = root.getChildFile("native tar");
+        require(dir.createDirectory().wasOk(), "Create TAR fixtures");
+        juce::MemoryOutputStream tar;
+        auto add = [&](const char *name, const File &source) {
+            std::array<char,512> header{};
+            std::memcpy(header.data(), name, std::strlen(name));
+            std::snprintf(header.data()+124, 12, "%011llo", static_cast<unsigned long long>(source.getSize()));
+            std::fill_n(header.data()+148, 8, ' ');
+            header[156] = '0';
+            std::memcpy(header.data()+257, "ustar", 5);
+            unsigned sum = 0;
+            for (auto c : header) sum += static_cast<unsigned char>(c);
+            std::snprintf(header.data()+148, 7, "%06o", sum);
+            tar.write(header.data(), header.size());
+            juce::FileInputStream input(source);
+            tar.writeFromInputStream(input, -1);
+            tar.writeRepeatedByte(0, size_t((512-source.getSize()%512)%512));
+        };
+        add("./Band/Lead.wav", sine);
+        auto one = tar.getMemoryBlock();
+        one.append(juce::MemoryBlock(1024, true).getData(), 1024);
+        require(dir.getChildFile("single.tar").replaceWithData(one.getData(), one.getSize()), "Single TAR");
+        add("./Band/Ref Mix.wav", reference);
+        tar.writeRepeatedByte(0, 1024);
+        for (String ext : {".tar", ".tgz", ".tar.gz"}) {
+            auto file = dir.getChildFile("Song" + ext);
+            if (ext == ".tar") require(file.replaceWithData(tar.getData(), tar.getDataSize()), "Create TAR");
+            else {
+                juce::GZIPCompressorOutputStream zip(file.createOutputStream().release(), 1, true, 31);
+                require(zip.write(tar.getData(), tar.getDataSize()), "Create gzip TAR");
+            }
+        }
+        auto found = scanLibrary(dir, s);
+        require(found.size() == 3, "Discover native TAR variants with two audio members");
+        for (auto &session : found) {
+            StringArray pending;
+            require(session.title() == "Song" && session.error.isEmpty() && prepare(session, s, {}, &pending).wasOk() &&
+                        pending.size() == 2 && !session.trackRoot.exists(), "List TAR without extracting");
+            require(prepare(session, s).wasOk() && session.unreadable.empty() &&
+                        session.trackRoot.getChildFile("Band/Lead.wav").hasIdenticalContentTo(sine) &&
+                        session.trackRoot.getChildFile("Band/Ref Mix.wav").hasIdenticalContentTo(reference),
+                    "Extract native TAR WAVs");
+        }
+        tar.reset();
+        add("../Outside.wav", sine);
+        tar.writeRepeatedByte(0, 1024);
+        auto unsafe = dir.getChildFile("unsafe.tar");
+        require(unsafe.replaceWithData(tar.getData(), tar.getDataSize()), "Create unsafe TAR");
+        Session bad{unsafe, true};
+        require(prepare(bad, s).failed() && !bad.trackRoot.exists(), "Reject escaping TAR member");
+    }
     auto sessions = scanLibrary(s.library, s);
     require(sessions.size() == 3, "Library folder and archives");
     auto find = [&](File f) -> Session {
@@ -672,6 +758,7 @@ void analysisTests(const File &root) {
 int musicTests(const File &);
 int sessionLibraryTests(const File &);
 int finishTests(const File &);
+void roughMixUiChecks(File);
 int dengHuaQiTests(const File &);
 int soundTests(const File&);
 int localeLayoutTests(const File&);
@@ -710,6 +797,10 @@ int main(int argc,char **argv) {
         classifierLocaleTests();
         testDiagnostics::begin("fixture setup");
         initialiseConsoleApp();
+        if (argc == 3 && std::string_view(argv[1]) == "--rough-mix") {
+            roughMixUiChecks(File(String::fromUTF8(argv[2])));
+            return 0;
+        }
         juce::TemporaryFile fixture(
             File::getSpecialLocation(File::tempDirectory).getChildFile("qianzou-test-fixture"));
         require(fixture.getFile().createDirectory().wasOk(), "Create private fixture directory");

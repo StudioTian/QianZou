@@ -1,5 +1,6 @@
 #pragma once
 #include "Processing.h"
+#include <vector>
 
 namespace qianzou {
 struct DengHuaQiScan {
@@ -15,7 +16,7 @@ var xiaoFengQiProposal(const Track &, const String &preset);
 void updateDengHuaQiTrim(var &, const var &);
 void dengHuaQiWarnings(Track &);
 double dengHuaQiResponse(const var &, double hz);
-double combinedResponse(const Track &, double hz);
+double combinedResponse(const Track &, double hz, int hpfOrder = 4);
 double dengHuaQiParameter(const String &key, double value);
 void applyDengHuaQi(Audio &, double rate, const var &, const var &measured);
 double xiaoFengQiCurve(double input, String character);

@@ -1,4 +1,9 @@
 #include "DengHuaQi.h"
+#include <cstddef>
+#include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
 #include "Core.h"
 #include "HunYinQi.h"
 #include <algorithm>
@@ -139,6 +144,7 @@ class Spectrum {
 
   public:
     Values average, peak, current;
+    double windowMean() const { return 2. * fft.front().real() / n; }
     int frames = 0;
     explicit Spectrum(int size)
         : n(size), input(n), window(n), fft(n), twiddles(n / 2), reversed(n), average(n / 2 + 1), peak(n / 2 + 1),
@@ -254,6 +260,7 @@ struct Channel {
     std::map<int, std::pair<int, Values>> lowByLevel;
     double frameEnergy = 0;
     std::vector<HumFrame> hum;
+    Values activeMeans;
     double dc = 0, squares = 0, previous = 0, decimated = 0, weight = 1;
     int downCount = 0, run = 0;
     explicit Channel(double rate) : a(shelf(rate)), b(highpass(rate)) {}
@@ -408,6 +415,7 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
                     double sample = s.decimated / decimation;
                     if (s.low.push(sample)) {
                         int db = (int)std::floor(powerDb(s.frameEnergy / (1024 * decimation)));
+                        if (db > -60) s.activeMeans.push_back(s.low.windowMean());
                         auto &[count, bins] = s.lowByLevel[db];
                         if (bins.empty())
                             bins.resize(s.low.current.size());
@@ -446,6 +454,7 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
     double tp = 0, humDb = silenceDb, humMargin = 0;
     int mains = 0;
     Values dc, avg(1025), maxSpec(1025), low(513), octaves(11);
+    double drift = 0.;
     int frames = 0, lowFrames = 0;
     Values activeLow(513);
     int activeLowFrames = 0;
@@ -454,6 +463,10 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
         s.tp.finish();
         tp = std::max(tp, s.tp.peak);
         dc.push_back(s.dc / std::max<juce::int64>(1, length));
+        if (s.activeMeans.size() >= 4) {
+            std::sort(s.activeMeans.begin(), s.activeMeans.end());
+            drift = std::max(drift, quantile(s.activeMeans, .9) - quantile(s.activeMeans, .1));
+        }
         while (s.wide.needsPadding())
             if (s.wide.push(0))
                 dengHuaQiScans[c].push(s.wide.current, rate, ((length - 1) / 2048) * 2048 / rate);
@@ -578,6 +591,7 @@ var analyse(const File &file, const File &cache, const Cancel &cancel) {
     put(v, "hitDecayMs", decays.empty() ? 100. : quantile(decays, .5));
     put(v, "gap", powerDb(gapEnergy / std::max<juce::int64>(1, length - activeSamples)));
     put(v, "dc", arrayOf(dc));
+    put(v, "dcDrift", drift);
     put(v, "clipCount", clips);
     put(v, "firstClip", firstClip);
     put(v, "humHz", mains);

@@ -1,4 +1,6 @@
 #include "SessionLibrary.h"
+#include <memory>
+#include "Tar.h"
 #include "Music.h"
 #include "Locale.h"
 #include <algorithm>
@@ -155,6 +157,8 @@ String noteTitle(const String &text) {
 String Session::title(bool includeExtension) const {
     auto name = alias.isNotEmpty() ? alias : archive && !includeExtension ? source.getFileNameWithoutExtension()
                                                                           : source.getFileName();
+    if (alias.isEmpty() && archive && !includeExtension && source.getFileName().endsWithIgnoreCase(".tar.gz"))
+        name = name.dropLastCharacters(4);
     return alternative.isEmpty() ? name : name + " · "_js + alternative;
 }
 String renderTitle(const Session &session) {
@@ -402,12 +406,13 @@ Result openPortableSession(const File &file, const Settings &s, File &library, F
     auto locate = [&](const File &base) { return relative == "." ? base : base.getChildFile(relative); };
     if (!locate(root).exists() && s.library.isDirectory()) root = s.library;
     auto target = locate(root);
-    if (!root.isDirectory() || !target.exists() || (!target.isDirectory() && !target.hasFileExtension("zip;rar;7z")))
+    if (!root.isDirectory() || !target.exists() ||
+        (!target.isDirectory() && !target.hasFileExtension("zip;rar;7z") && !isTar(target)))
         return Result::fail(TRANS("The source session could not be found in the library."));
     Session session{target, !target.isDirectory()};
     StringArray pending;
     auto available = prepare(session, s, {}, &pending);
-    if (available.failed() || (!session.archive && session.tracks.size() < 2))
+    if (available.failed())
         return Result::fail(TRANS("The source session could not be found in the library."));
     auto names = matchTracks(doc["tracks"], session);
     auto dir = stateDir(s, session);

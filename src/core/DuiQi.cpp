@@ -1,4 +1,7 @@
 #include "Music.h"
+#include <cstddef>
+#include <utility>
+#include <vector>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -178,7 +181,7 @@ var measureDuiQi(const Signal &ref, const Signal &mic, double rate, bool rotatio
             String((double)best["gainDb"], 2) + " dB over " + String((int)windows.size()) + " attack windows.");
     return result;
 }
-void applyMicDuiQi(Audio &audio, double rate, const var &v) {
+void applyMicDuiQi(Audio &audio, double rate, const var &v, bool applyPolarity) {
     double shift = std::clamp((double)v["ms"], -100., 100.) * rate / 1000;
     for (auto &s : audio) {
         if ((double)v["phaseHz"] > 0)
@@ -188,7 +191,7 @@ void applyMicDuiQi(Audio &audio, double rate, const var &v) {
             for (size_t i = 0; i < s.size(); ++i)
                 s[i] = interpolate(src, i - shift);
         }
-        if ((bool)v["invert"])
+        if (applyPolarity && (bool)v["invert"])
             for (auto &x : s)
                 x = -x;
     }

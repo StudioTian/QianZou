@@ -1,5 +1,9 @@
 #pragma once
 #include "Music.h"
+#include <cstddef>
+#include <memory>
+#include <utility>
+#include <vector>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -28,6 +32,7 @@ struct HunYinQiChannel {
     double db = -35, pan = 0;
     bool copy=false,panLocked=false;
     bool moved = false, panEdited = false, solo = false, mute = false, needsStart = false;
+    String output;
 };
 struct HunYinQiDesk {
     std::vector<HunYinQiChannel> channels;
@@ -41,6 +46,7 @@ struct HunYinQiDesk {
     std::vector<double> overview;
     var prior, initialMarkers, markerBasis;
     BeatGrid grid;
+    double renderLeadIn = 0;
     HunYinQiDesk(const Review &, const var &saved, double tempo = 0);
     void startFaders(const std::map<String, double> &levels);
     void select(int, bool ctrl = false, bool shift = false, bool passSolo = true);

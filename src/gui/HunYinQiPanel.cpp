@@ -1,4 +1,11 @@
 #include "HunYinQiPanel.h"
+#include <cstddef>
+#include <exception>
+#include <initializer_list>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -266,11 +273,18 @@ class HunYinQiPanel::Strip final : public juce::Component, public juce::Settable
             p.moveFader(i, step * (e.mods.isCtrlDown() ? .1 : .5), e.mods.isAltDown());
     }
     void renameTape() {
-        if(p.cuHun)return;
         auto t = p.track(i);
         if (!t)
             return;
         auto id = t->name;
+        if (p.cuHun) {
+            p.nameAt(p.getLocalArea(this, tape), p.desk.channels[i].output, [&owner = p, index = i](String text) {
+                if (text.isEmpty()) return;
+                renameCuHunChannel(owner.desk, index, text);
+                owner.sync();
+            });
+            return;
+        }
         p.nameAt(p.getLocalArea(this, tape), t->output, [&p = p, id](String text) {
             p.write(id, "handName", text);
             p.refreshReview();
@@ -344,7 +358,6 @@ class HunYinQiPanel::Overview final : public juce::Component {
     void mouseMove(const juce::MouseEvent &e) override { cursor = time(e.x); }
     void mouseDown(const juce::MouseEvent &e) override {
         cursor = time(e.x);
-        if(p.cuHun){p.player.seek(cursor);repaint();mode=0;return;}
         part = hit(e.getPosition());
         old = p.desk.stretch;
         mode = 0;
@@ -376,6 +389,10 @@ class HunYinQiPanel::Overview final : public juce::Component {
         }
         if (part >= 0)
             mode = 1;
+        else if (p.cuHun) {
+            p.player.seek(cursor);
+            repaint();
+        }
         else if (std::abs(e.x - x(old.start)) <= 6)
             mode = 2;
         else if (std::abs(e.x - x(old.start + old.length)) <= 6)
@@ -403,7 +420,9 @@ class HunYinQiPanel::Overview final : public juce::Component {
         }
     }
     void mouseUp(const juce::MouseEvent &e) override {
-        if (mode >= 2 && e.mouseWasDraggedSinceMouseDown()) {
+        if (p.cuHun && mode == 1 && !e.mouseWasDraggedSinceMouseDown()) {
+            p.player.seek(p.desk.parts[part].at);
+        } else if (mode >= 2 && e.mouseWasDraggedSinceMouseDown()) {
             p.sync();
             p.request();
         } else if (mode == 4 && e.getNumberOfClicks() == 1) {
@@ -418,7 +437,6 @@ class HunYinQiPanel::Overview final : public juce::Component {
         mode = 0;
     }
     void mouseDoubleClick(const juce::MouseEvent &e) override {
-        if(p.cuHun)return;
         int i = hit(e.getPosition());
         if (i >= 0)
             renamePart(i);
@@ -674,8 +692,9 @@ juce::ThreadPool &HunYinQiPanel::workerPool() {
     return pool->threads;
 }
 
-HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
-    : EditorPanel(std::move(c), kind), desk(kind == Page::cuHun ? Review{} : ctx.review, ctx.state["hunYinQi"]), review(ctx.review), reflected(ctx.state) {
+HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind, Ask prompt)
+    : EditorPanel(std::move(c), kind), desk(kind == Page::cuHun ? Review{} : ctx.review, ctx.state["hunYinQi"]),
+      ask(std::move(prompt)), review(ctx.review), reflected(ctx.state) {
     cuHun = kind == Page::cuHun;
     if (cuHun) {
         renderedDesk = background([dir = ctx.rendered, source = ctx.review, state = ctx.state] {
@@ -718,15 +737,13 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
         monitor.yinLiangPiPei = false;
         monitor.loop = false;
         addAndMakeVisible(sendDesk);
-        sendDesk.setEnabled(false);
-        sendDesk.onClick = [this] {
+        addAndMakeVisible(addMarker);
+        addMarker.onClick = [this] {
+            desk.addPart(player.position());
             sync();
-            if (!save())
-                return;
-            String why;
-            inform(sendCuHun(ctx.rendered, draft["cuHun"], why) ? "Updated the rendered DAW projects."
-                                                                      : why);
         };
+        sendDesk.setEnabled(false);
+        sendDesk.onClick = [this] { confirmCuHunSave(true, false); };
     }
     master = std::make_unique<Master>(*this);
     overview = std::make_unique<Overview>(*this);
@@ -793,7 +810,7 @@ HunYinQiPanel::HunYinQiPanel(EditorContext c, Page kind)
     openingBar.setName(TRANS("Preparing the mixer"));
     openingBar.setPercentageDisplay(false);
     play.setEnabled(false);
-    response = std::make_unique<ResponsePlot>(ctx.style, false);
+    response = std::make_unique<ResponsePlot>(ctx.style, false, ctx.settings.hpfOrder);
     response->compact = true;
     addAndMakeVisible(*response);
     response->edit = [this](String op, String field, double x) {
@@ -953,21 +970,75 @@ void HunYinQiPanel::flushDesk() {
     savedMutes.clear();
 }
 bool HunYinQiPanel::apply() {
-    if (!cuHun) {
-        flushDesk();
-        return EditorPanel::apply();
-    }
+    if (cuHun) return saveRough(false);
+    flushDesk();
+    return EditorPanel::apply();
+}
+void HunYinQiPanel::saveAndClose() {
+    if (!cuHun) return EditorPanel::saveAndClose();
+    if (initial) return;
+    if (!sendDesk.isEnabled() || !cuHunLevelsChanged(openedMix, cuHunState(desk)))
+        return confirmCuHunSave(false, true);
+    auto question = juce::MessageBoxOptions::makeOptionsYesNoCancel(juce::MessageBoxIconType::QuestionIcon,
+        displayText("Rough mix"), displayText("Also send the changed mix to the DAW project?"),
+        displayText("Send to the DAW project"), displayText("Save mix only"), displayText("Cancel"), this);
+    ask(question, [self = SafePointer<HunYinQiPanel>(this)](int answer) {
+        if (self && answer != 0) self->confirmCuHunSave(answer == 1, true);
+    });
+}
+void HunYinQiPanel::confirmCuHunSave(bool send, bool close) {
+    auto complete = [self = SafePointer<HunYinQiPanel>(this), send, close] {
+        if (self && self->saveRough(send)) {
+            if (close && self->dismiss) self->dismiss();
+            else if (send) self->inform("Updated the rendered DAW projects.");
+        }
+    };
+    auto mix = cuHunState(desk);
+    bool rewrite = send || !sameDecision(mix["parts"], openedMix["parts"]);
+    for (const auto &c : desk.channels)
+        rewrite |= c.output != openedMix["channels"].getProperty(c.id, {})["output"].toString();
+    if (rewrite && cuHunProjectsEdited(ctx.rendered, manifest)) {
+        auto question = juce::MessageBoxOptions::makeOptionsOkCancel(juce::MessageBoxIconType::WarningIcon,
+            displayText("Rough mix"), displayText("A project was edited in the DAW. Update the rendered projects?"),
+            displayText("Update projects"), displayText("Cancel"), this);
+        ask(question, [complete](int answer) { if (answer == 1) complete(); });
+    } else complete();
+}
+bool HunYinQiPanel::saveRough(bool send) {
+    if (initial) return false;
+    flushDesk();
+    auto beforeSave = copyObject(draft);
     auto mix = cuHunState(desk);
     put(mix, "sessionId", manifest["sessionId"]);
     put(mix, "renderReference", manifest["referencePath"]);
     put(mix, "monitorReference", desk.reference);
     put(draft, "cuHun", mix);
-    pendingDesk = false;
+    bool renamed = false;
+    for (const auto &c : desk.channels)
+        if (openedMix["channels"].getProperty(c.id, {})["output"].toString() != c.output) {
+            write(c.id, "handName", c.output);
+            renamed = true;
+        }
+    if (!sameDecision(mix["parts"], openedMix["parts"])) {
+        write("hunYinQi", "markers", mix["parts"]);
+        write("hunYinQi", "markerBasis", manifest["projectMusic"]["markers"]);
+        write("hunYinQi", "markersEdited", true);
+    }
     if (referenceEdited)
         write("hunYinQi", "reference", desk.reference);
-    if (!EditorPanel::apply())
+    if (renamed) player.stop();
+    String error;
+    if (!saveCuHun(ctx.rendered, mix, send, error, [this] { return EditorPanel::apply(); }, diskManifest)) {
+        draft = std::move(beforeSave);
+        inform(error);
         return false;
-    return saveJson(ctx.rendered.getChildFile("Report/mix.json"), mix);
+    }
+    openedMix = mix;
+    ctx.state = copyObject(draft);
+    diskManifest = juce::JSON::parse(ctx.rendered.getChildFile("Report/report.json"));
+    if (diskManifest.hasProperty("lengthSamples")) manifest = diskManifest;
+    if (renamed) request();
+    return true;
 }
 void HunYinQiPanel::updatePriority() {
     StringArray names;
@@ -1180,13 +1251,15 @@ void HunYinQiPanel::timerCallback() {
         if (renderedDesk.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
         try {
             std::tie(manifest, review, desk) = renderedDesk.get();
+            openedMix = cuHunState(desk);
+            diskManifest = manifest;
+            if (!diskManifest.hasProperty("projectTimeline"))
+                diskManifest = juce::JSON::parse(ctx.rendered.getChildFile("Report/report.json"));
             ctx.settings.panLaw = manifest.getProperty("panLaw", ctx.settings.panLaw);
             ctx.session.trackRoot = ctx.rendered;
             ctx.session.references.clear();
             if (auto file = manifest["referencePath"].toString(); file.isNotEmpty())
                 ctx.session.references.add(file);
-            sendDesk.setEnabled(manifest["project"].toString().isNotEmpty() ||
-                                manifest["writtenProjects"].size() > 0);
             buildStrips();
             sync(false);
         } catch (const std::exception &e) {
@@ -1277,6 +1350,9 @@ void HunYinQiPanel::timerCallback() {
     openingBar.setVisible(initial);
     cancel.setVisible(initial);
     accept.setEnabled(!initial);
+    addMarker.setEnabled(!initial);
+    if (cuHun) sendDesk.setEnabled(!initial && (manifest["project"].toString().isNotEmpty() ||
+                                                manifest["writtenProjects"].size() > 0));
     progressDot.setVisible(!initial && filling());
     progressDot.setColour(juce::Label::textColourId, ctx.style.red);
     progressDot.setAlpha((float)(.65 + .35 * std::sin(lastTick / 190.)));
@@ -1317,7 +1393,7 @@ bool HunYinQiPanel::keyPressed(const juce::KeyPress &k) {
         return true;
     }
     auto code = k.getKeyCode();
-    if (!cuHun && code == 'M') {
+    if (code == 'M') {
         desk.addPart(overview->isMouseOver() ? overview->cursor : player.position());
         sync();
         return true;
@@ -1343,7 +1419,10 @@ void HunYinQiPanel::layout(Rectangle<int> a) {
         int w = btn == &yinLiangPiPei ? 113 : btn == &play ? 104 : std::min(78, header.getWidth());
         btn->setBounds(header.removeFromLeft(w).reduced(2, 1));
     }
-    if(cuHun)sendDesk.setBounds(header.removeFromLeft(175));
+    if (cuHun) {
+        addMarker.setBounds(header.removeFromLeft(110).reduced(2, 1));
+        sendDesk.setBounds(header.reduced(2, 1));
+    }
     overview->setBounds(a.removeFromTop(std::clamp(a.getHeight() / 7, 65, 120)));
     a.removeFromTop(7);
     auto lower = a.removeFromBottom(cuHun?0:std::clamp(a.getHeight() / 3, 110, 245));
@@ -1503,12 +1582,19 @@ void HunYinQiPanel::nameAt(Rectangle<int> bounds, String text, std::function<voi
     };
 }
 void HunYinQiPanel::trackMenu(int i) {
-    if(cuHun)return;
     auto *t = track(i);
     if (!t)
         return;
     auto self = SafePointer<HunYinQiPanel>(this);
     juce::PopupMenu m;
+    auto renameTape = [self, i] {
+        if (self && self->strips.contains(i)) self->strips[i]->renameTape();
+    };
+    if (cuHun) {
+        m.addItem("Rename…"_js, renameTape);
+        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(strips[i].get()));
+        return;
+    }
     for(bool fx:{false,true})for(bool stereo:{true,false})m.addItem(String(fx?"FX ":"Duplicate ")+(stereo?"stereo":"mono"),[self,i,fx,stereo]{
         if(!self)return;auto* t=self->track(i);if(!t)return;auto saved=self->desk.save();put(self->draft,"hunYinQi",saved);
         self->review.mix=saved;addCopy(self->draft,self->review,*t,fx,stereo);self->refreshReview();
@@ -1518,10 +1604,7 @@ void HunYinQiPanel::trackMenu(int i) {
     for(auto& tr:review.tracks)if(tr.removed)restore.addItem(tr.copyTag.isEmpty()?tr.name:tr.output,[self,key=tr.name]{if(self){self->setRemoved(key,false);}});
     if(restore.getNumItems())m.addSubMenu("Restore removed track",restore);
     m.addSeparator();
-    m.addItem("Rename…"_js, [self, i] {
-        if (self && self->strips.contains(i))
-            self->strips[i]->renameTape();
-    });
+    m.addItem("Rename…"_js, renameTape);
     m.addSubMenu("Change type", typeMenu(t->classification, [self, id=t->sourceName()](int type, String version) {
                      if (!self) return;
                      for (auto &track : self->review.tracks)

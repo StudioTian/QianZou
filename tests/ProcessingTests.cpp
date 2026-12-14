@@ -1,4 +1,9 @@
 #include "core/Processing.h"
+#include <cstddef>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 #include "core/RenderMedia.h"
 #include "core/RenderJobs.h"
 #include "core/XiaoGuoQiChuanJie.h"
@@ -385,6 +390,18 @@ int processingTests(const File &root) {
     }
     auto again = renderSession(s, r, settings, opts);
     test(again.written == 0 && again.skipped == first.written, "unchanged media skipped");
+    {
+        auto noHtml = opts;
+        noHtml.htmlReport = false;
+        auto noReport = renderSession(s, r, settings, noHtml);
+        auto meta = juce::JSON::parse(noReport.folder.getChildFile("Report/report.json"));
+        auto mix = juce::JSON::parse(noReport.folder.getChildFile("Report/mix.json"));
+        String error;
+        test(noReport.written == 0 && !noReport.folder.getChildFile("Report/report.html").exists() &&
+             meta["outputs"].size() > 0 && mix["channels"].isObject() && sendCuHun(noReport.folder, mix, error) &&
+             !noReport.folder.getChildFile("Report/report.html").exists(),
+             "HTML opt-out retires prior HTML and survives Rough mix Send");
+    }
     test(project.appendText("\n// User edit\n"), "simulate user-saved project");
     opts.onlyChanged = false;
     renderSession(s, r, settings, opts);

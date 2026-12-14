@@ -1,4 +1,12 @@
 #include "Editors.h"
+#include <cstddef>
+#include <exception>
+#include <initializer_list>
+#include <iterator>
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
 #include "core/RenderMedia.h"
 #include "HunYinQiPanel.h"
 #include <algorithm>
@@ -29,10 +37,7 @@ EditorPanel::EditorPanel(EditorContext c, Page p) : ctx(std::move(c)), page(p), 
         if (dismiss)
             dismiss();
     };
-    accept.onClick = [this] {
-        if (save() && dismiss)
-            dismiss();
-    };
+    accept.onClick = [this] { saveAndClose(); };
     accept.setColour(juce::TextButton::buttonColourId, ctx.style.selection);
     status.setColour(juce::Label::textColourId, ctx.style.muted);
     status.setFont(font(13));
@@ -64,6 +69,9 @@ bool EditorPanel::save() {
     if (!ok)
         inform("Changes could not be saved. Check the destination and try again.");
     return ok;
+}
+void EditorPanel::saveAndClose() {
+    if (save() && dismiss) dismiss();
 }
 void EditorPanel::heading(Graphics &g, String title, Rectangle<int> a) {
     caption(g, title, a, ctx.style.ink, 15, true);
@@ -520,7 +528,7 @@ class RenderPanel final : public EditorPanel {
         for (juce::Component *p : std::initializer_list<juce::Component *>{
                  &destination, &browse, &rate,   &bits,  &quChuJingYin, &pan,    &mode, &reaper, &grid,   &level,
                  &click,       &midi,   &spikes, &parts, &daw,   &cubase, &live, &aaf,    &target, &protect,
-                 &originals, &liveChains})
+                 &originals, &liveChains, &htmlReport})
             addAndMakeVisible(p);
         auto saved = ctx.state["sessionOptions"]["render"];
         destination.setText(saved["destination"].toString());
@@ -539,6 +547,7 @@ class RenderPanel final : public EditorPanel {
         aaf.setToggleState(saved["aaf"], juce::dontSendNotification);
         protect.setToggleState(saved.getProperty("protectEdits", true), juce::dontSendNotification);
         originals.setToggleState(saved["originals"], juce::dontSendNotification);
+        htmlReport.setToggleState(saved.getProperty("htmlReport", true), juce::dontSendNotification);
         requestedLiveChains = saved["liveChains"];
         liveChains.onClick = [this] { requestedLiveChains = liveChains.getToggleState(); };
         options(target, {"For Pro Tools", "For Logic"},
@@ -605,7 +614,7 @@ class RenderPanel final : public EditorPanel {
         boundsRow(a.removeFromTop(28), {&midi, &spikes, &protect});
         boundsRow(a.removeFromTop(28), {&reaper, &daw, &cubase});
         boundsRow(a.removeFromTop(28), {&live, &aaf, &target});
-        boundsRow(a.removeFromTop(28), {&originals, &liveChains});
+        boundsRow(a.removeFromTop(28), {&originals, &liveChains, &htmlReport});
         info = a.removeFromTop(60);
     }
     void paint(Graphics &g) override {
@@ -658,6 +667,8 @@ class RenderPanel final : public EditorPanel {
         o.originals = originals.getToggleState();
         o.liveChains = liveChains.getToggleState();
         put(cfg, "originals", o.originals);
+        o.htmlReport = htmlReport.getToggleState();
+        put(cfg, "htmlReport", o.htmlReport);
         put(cfg, "liveChains", requestedLiveChains);
         put(cfg, "bits", bits.getItemText(requestedBits - 1));
         put(cfg, "levelEnvelope", requestedLevel == 1);
@@ -677,6 +688,7 @@ class RenderPanel final : public EditorPanel {
     int requestedBits = 1, requestedLevel = 1;
     bool requestedLiveChains = false;
     juce::ToggleButton originals{"Copy originals to muted folder"}, liveChains{"Live FX chains in DAWproject"};
+    juce::ToggleButton htmlReport{"HTML report"};
     void updateFormats() {
         liveChains.setEnabled(daw.getToggleState() && !aaf.getToggleState() && !live.getToggleState());
         liveChains.setToggleState(liveChains.isEnabled() && requestedLiveChains, juce::dontSendNotification);
@@ -849,7 +861,9 @@ class PresetPanel final : public EditorPanel {
             int w = juce::GlyphArrangement::getStringWidthInt(font(11), label) + 2;
             if (line.getWidth() < w)
                 line = a.removeFromTop(15);
-            bool active = String(stage.key) == "wav" || (example && enabled(example->plan[stage.key]));
+            String key(stage.key);
+            bool active = key == "wav" || key == "format" || (example && enabled(example->plan[stage.key]));
+            if (key == "dc") active = active && ctx.settings.dcMode == "filter";
             if (String(stage.key) == "ultrasonic")
                 active = example && (double)example->data["rate"] > 44100;
             caption(g, label, line.removeFromLeft(w), active ? ctx.style.ink : ctx.style.muted.withAlpha(.55f),
@@ -1228,8 +1242,9 @@ void EditorWindow::closeButtonPressed() {
     question->addButton("SAVE CHANGES", 2, juce::KeyPress(juce::KeyPress::returnKey));
     question->enterModalState(
         true, juce::ModalCallbackFunction::create([self = SafePointer<EditorWindow>(this)](int answer) {
-            if (self && (answer == 1 || (answer == 2 && self->panel->save())))
-                self->panel->dismiss();
+            if (!self) return;
+            if (answer == 1) self->panel->dismiss();
+            if (answer == 2) self->panel->saveAndClose();
         }),
         true);
 }

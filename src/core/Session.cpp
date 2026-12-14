@@ -1,4 +1,8 @@
 #include "XiaoGuoQiChuanJie.h"
+#include <exception>
+#include <initializer_list>
+#include <utility>
+#include <vector>
 #include "Yamnet.h"
 #include "Core.h"
 #include "Music.h"
@@ -136,7 +140,9 @@ void inspect(Track &t) {
     if (auto *a = v["dc"].getArray())
         for (auto &x : *a)
             dc = std::max(dc, std::abs((double)x));
-    if (dc > 0.001)
+    if (double(v["dcDrift"]) > .002)
+        addWarning("DC", "Subtract offset", "Slow DC drift", W::amber);
+    else if (dc > 0.001)
         addWarning("DC", "Subtract offset", "Largest channel mean " + String(dc * 100, 2) + "% of full scale.", W::amber);
     if (sp >= -72 && rms < -42) addWarning("Low level", "Raise gain", "Active RMS " + db(rms) + " FS.", W::amber);
     if ((int)v["realBits"] < (int)v["bits"])

@@ -1,5 +1,7 @@
 #pragma once
 #include "Core.h"
+#include <cstddef>
+#include <vector>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -19,11 +21,12 @@ struct Stage {
     const char *key, *label;
     bool bypassed = false;
 };
-inline constexpr Stage processingPath[]{{"hum", "Hum"},
+inline constexpr Stage processingPath[]{{"format", "Common format, polarity and mono or pair"},
+                                        {"hum", "Hum"},
                                         {"duiQi", "Align"},
-                                        {"quLouYin", "Bleed reduction"},
                                         {"hpf", "HPF"},
                                         {"lpf", "LPF"},
+                                        {"dc", "DC"},
                                         {"zaoYinMen", "Gate"},
                                         {"dengHuaQi", "EQ"},
                                         {"quChuJingYin", "Strip silence"},
@@ -37,6 +40,7 @@ inline constexpr Stage processingPath[]{{"hum", "Hum"},
                                         {"ceiling", "Final level"},
                                         {"wav", "WAV"}};
 inline String stageName(const String &key) {
+    if (key == "quLouYin") return "Bleed reduction";
     for (const auto &stage : processingPath)
         if (key == stage.key) return stage.label;
     return key;
@@ -55,7 +59,7 @@ String familyColour(const String &family);
 inline var value(const var &op) { return op["value"]; }
 inline bool enabled(const var &op) { return (bool)op["value"]["enabled"]; }
 void overlayProperties(var &dest, const var &source);
-void applyTrackPolarity(Audio &, const Track &);
+void applyTrackPolarity(Audio &, const Track &, bool invertAtAlign = true);
 Audio readAudio(const File &, double &rate);
 Audio readAudioWindow(const File &, int rate, int64_t start, size_t frames);
 Audio resample(const Audio &, double from, double to, const Cancel &cancel = {});
@@ -64,6 +68,10 @@ Audio resampleWindow(const Audio &, double from, double to, int64_t inputStart, 
 // References contain estimated bleed at the target microphone, already on its timeline.
 void applyQuLouYin(Audio &target, const Audio &references, double amount);
 void filter(Audio &, double rate, double hz, int slope, bool highPass, bool zeroPhase);
+inline int filterSlope(const var &v, bool highPass, int hpfOrder) {
+    if (int slope = v["slope"]; slope > 0) return slope;
+    return v["option"].toString() == "B" ? (highPass ? 12 * hpfOrder : 36) : 12;
+}
 void subtractHum(Audio &, double rate, int mains, bool notch);
 void applyZaoYinMen(Audio &, double rate, const var &params);
 void applyDrumSidechain(Audio &, const Audio &key, double rate, double spill, double floorDb,
@@ -108,6 +116,7 @@ struct RenderOptions {
     std::optional<bool> splitParts;
     bool forceSerial = false;
     bool originals = false, liveChains = false;
+    bool htmlReport = true;
 };
 struct RenderResult {
     File folder;

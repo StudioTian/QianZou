@@ -1,4 +1,9 @@
 #include "DengHuaQi.h"
+#include <cstddef>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+#include <vector>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -493,7 +498,7 @@ double dengHuaQiParameter(const String &key, double x) {
     return std::round(10 * std::clamp(x, -15., 15.)) / 10.;
 }
 double dengHuaQiResponse(const var &v, double hz) { return Response(v).db(hz); }
-double combinedResponse(const Track &t, double hz) {
+double combinedResponse(const Track &t, double hz, int hpfOrder) {
     auto op = t.plan["dengHuaQi"];
     double db = enabled(op) ? dengHuaQiResponse(value(op), hz) : 0;
     double rate = std::max(4000., (double)t.data["rate"]);
@@ -503,9 +508,7 @@ double combinedResponse(const Track &t, double hz) {
             continue;
         auto v = value(f);
         double cut = number(v, "hz", hp ? 40 : 18000, 5., rate * .48);
-        int slope = v["slope"];
-        if (!slope)
-            slope = v["option"].toString() == "B" ? (hp ? 48 : 36) : 12;
+        int slope = filterSlope(v, hp, hpfOrder);
         double ratio = std::tan(pi * std::min(hz / rate, .499999)) / std::tan(pi * cut / rate);
         db -= 10 * std::log10(1 + std::pow(hp ? 1 / std::max(1.e-8, ratio) : ratio, slope / 3.));
     }

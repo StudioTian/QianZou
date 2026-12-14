@@ -1,5 +1,7 @@
 #pragma once
 #include "HunYinQi.h"
+#include <cstddef>
+#include <vector>
 #include <cstdint>
 #include <functional>
 namespace qianzou {
@@ -31,6 +33,11 @@ Audio alignedReference(const File &, int rate, size_t length, double offset);
 Review cuHunTracks(const var &manifest, const Review &session);
 HunYinQiDesk cuHunDesk(const Review &, const var &manifest, const var &saved);
 var cuHunState(const HunYinQiDesk &);
+bool cuHunLevelsChanged(const var &before, const var &after);
+String renameCuHunChannel(HunYinQiDesk &, int index, String requested);
+bool cuHunProjectsEdited(const File &, const var &manifest);
+bool saveCuHun(const File &, const var &mix, bool sendLevels, String &error,
+               const std::function<bool()> &saveSession = {}, const var &expectedManifest = {});
 void prepareCuHunSection(const File &, const var &, const SectionUpdate &, const Cancel &,
                          std::function<void(bool)>, String referenceChoice = {}, const Settings * = nullptr);
 int cuHunRowBreak(const std::vector<HunYinQiChannel> &);

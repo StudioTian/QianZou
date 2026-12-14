@@ -1,4 +1,5 @@
 #include "XiaoGuoQiChuanJie.h"
+#include <cstddef>
 #include "DengHuaQi.h"
 #include "Music.h"
 #include <algorithm>
@@ -8,9 +9,13 @@
 #include <complex>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <new>
 #include <numbers>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 #if JUCE_MAC
 #include <Accelerate/Accelerate.h>
 #endif
@@ -146,14 +151,14 @@ void removeDc(Audio &a, double rate) {
                 x -= dc;
     }
 }
-Audio corrected(const Session &s, const Track &t, double target, const Settings &settings, const Cancel &cancel) {
+Audio commonFormat(const Session &s, const Track &t, double target, const Settings &settings, const Cancel &cancel) {
     double rate = 0;
     auto a = readAudio(s.trackRoot.getChildFile(t.sourceName()), rate);
     if (rate != target)
         a = resample(a, rate, target, cancel);
-    if (enabled(t.plan["dc"]))
+    if (settings.dcMode != "off" && enabled(t.plan["dc"]))
         removeDc(a, target);
-    applyTrackPolarity(a, t);
+    applyTrackPolarity(a, t, false);
     if (a.size() == 2 && enabled(t.plan["polarity"]))
         for (auto &x : a[1])
             x = -x;
@@ -162,18 +167,40 @@ Audio corrected(const Session &s, const Track &t, double target, const Settings 
             a[0][i] = (a[0][i] + a[1][i]) * .5;
         a.resize(1);
     }
+    return a;
+}
+void correctHum(Audio &a, const Track &t, double target, const Settings &settings) {
     if (enabled(t.plan["hum"]))
         subtractHum(a, target, (int)value(t.plan["hum"])["hz"], settings.humMethod == "notch");
+}
+void alignMic(Audio &a, const Track &t, double target) {
     if (enabled(t.plan["duiQi"]) && !(bool)value(t.plan["duiQi"])["vocal"])
-        applyMicDuiQi(a, target, value(t.plan["duiQi"]));
+        applyMicDuiQi(a, target, value(t.plan["duiQi"]), false);
     auto start = std::llround(double(t.plan["timelineStart"]) * target);
     if (start > 0)
         for (auto &lane : a) lane.insert(lane.begin(), size_t(start), 0.);
-    return a;
 }
-int slopeOf(const var &v, bool hp) {
-    int slope = v["slope"];
-    return slope > 0 ? slope : v["option"].toString() == "B" ? (hp ? 48 : 36) : 12;
+Audio corrected(const Session &s, const Track &t, double target, const Settings &settings, const Cancel &cancel) {
+    auto audio = commonFormat(s, t, target, settings, cancel);
+    correctHum(audio, t, target, settings);
+    alignMic(audio, t, target);
+    return audio;
+}
+void filterDrift(Signal &samples, double rate) {
+    if (samples.empty()) return;
+    // Two opposite passes give zero phase and a combined -3 dB corner at 2 Hz.
+    const double pole = std::tan(pi * 2. / rate) * std::sqrt(std::sqrt(2.) - 1.);
+    const double step = 2. * pole / (1. + pole);
+    auto pass = [step](auto first, auto last) {
+        double baseline = *first;
+        for (; first != last; ++first) {
+            double difference = *first - baseline;
+            baseline += step * difference;
+            *first = (1. - step / 2.) * difference;
+        }
+    };
+    pass(samples.begin(), samples.end());
+    pass(samples.rbegin(), samples.rend());
 }
 void scale(Audio &a, double mult) {
     for (auto &s : a)
@@ -220,10 +247,11 @@ void subtractBleed(Audio &target, const Audio &removed) {
         for (size_t i = 0; i < target[c].size(); ++i) target[c][i] -= removed[c][i];
 }
 } // namespace
-void applyTrackPolarity(Audio &audio, const Track &t) {
+void applyTrackPolarity(Audio &audio, const Track &t, bool invertAtAlign) {
     auto polarity = t.plan["invertTrack"], align = t.plan["duiQi"];
     bool alignInverts = enabled(align) && !(bool)value(align)["vocal"] && (bool)value(align)["invert"];
-    if (polarity.isObject() && enabled(polarity) != alignInverts)
+    bool invert = polarity.isObject() ? enabled(polarity) : alignInverts;
+    if (invert != (invertAtAlign && alignInverts))
         for (auto &lane : audio)
             for (auto &x : lane) x = -x;
 }
@@ -581,8 +609,8 @@ void applyClips(Audio &a, double rate, const std::vector<Clip> &clips) {
             s[i] *= gain;
     }
 }
-static Audio drumCorrected(const Session &s, const Track &t, double rate, const Settings &settings, const Cancel &cancel) {
-    auto audio = corrected(s, t, rate, settings, cancel);
+static void reduceBleed(Audio &audio, const Session &s, const Track &t, double rate, double micGain,
+                        const Settings &settings, const Cancel &cancel) {
     auto bleed = value(t.plan["quLouYin"]);
     if ((bool)bleed["enabled"] && (double)bleed["amount"] > 0 && bleed["references"].isArray()) {
         const auto &refs = *bleed["references"].getArray();
@@ -591,7 +619,7 @@ static Audio drumCorrected(const Session &s, const Track &t, double rate, const 
             mic.name = ref["name"].toString();
             mic.plan = ref["corrections"];
             auto lanes = corrected(s, mic, rate, settings, cancel);
-            double scale = (double)ref["spill"] / lanes.size();
+            double scale = micGain * (double)ref["spill"] / lanes.size();
             auto mono = std::move(lanes.front());
             for (auto &x : mono) x *= scale;
             for (size_t c = 1; c < lanes.size(); ++c)
@@ -643,27 +671,48 @@ static Audio drumCorrected(const Session &s, const Track &t, double rate, const 
             subtractBleed(audio, removed);
         }
     }
-    return audio;
 }
 Prepared prepareAudio(const Session &s, const Track &t, double rate, const Settings &settings, bool stopBeforeZaoYinMen,
                       const Cancel &cancel) {
     Prepared p;
-    p.audio = drumCorrected(s, t, rate, settings, cancel);
+    p.audio = commonFormat(s, t, rate, settings, cancel);
     auto partner = t.plan["joinTrack"].toString();
+    Track other;
+    double match = 1.;
     if (partner.isNotEmpty()) {
-        Track other;
         other.name = partner;
         other.plan = t.plan["joinPlan"];
-        auto right = drumCorrected(s, other, rate, settings, cancel);
+        auto right = commonFormat(s, other, rate, settings, cancel);
         if (p.audio.size() != 1 || right.size() != 1)
             throw std::runtime_error("Stereo join requires two mono files");
-        double match = t.plan.getProperty("joinGain", 1.);
+        match = t.plan.getProperty("joinGain", 1.);
         scale(right, match);
-        size_t n = std::max(p.audio[0].size(), right[0].size());
-        p.audio[0].resize(n);
-        right[0].resize(n);
+        // Extend the shorter mic before Align, so a delayed hit can ring into its partner's tail.
+        auto offset = [rate](const Track &mic) {
+            return size_t(std::max(0LL, std::llround(double(mic.plan["timelineStart"]) * rate)));
+        };
+        auto leftStart = offset(t), rightStart = offset(other);
+        auto end = std::max(leftStart + p.audio[0].size(), rightStart + right[0].size());
+        p.audio[0].resize(end - leftStart);
+        right[0].resize(end - rightStart);
         p.audio.push_back(std::move(right[0]));
     }
+    // Joined channels keep their own microphone measurements and bypass boxes.
+    auto perSource = [&](auto process) {
+        if (partner.isEmpty()) {
+            process(p.audio, t);
+            return;
+        }
+        Audio lane(1);
+        for (size_t c = 0; c < 2; ++c) {
+            lane[0].swap(p.audio[c]);
+            process(lane, c == 0 ? t : other);
+            lane[0].swap(p.audio[c]);
+        }
+    };
+    perSource([&](Audio &a, const Track &mic) { correctHum(a, mic, rate, settings); });
+    perSource([&](Audio &a, const Track &mic) { alignMic(a, mic, rate); });
+    perSource([&](Audio &a, const Track &mic) { reduceBleed(a, s, mic, rate, &mic == &other ? match : 1., settings, cancel); });
     for (bool hp : {true, false}) {
         if (cancel && cancel()) throw std::runtime_error("Cancelled");
         auto op = t.plan[hp ? "hpf" : "lpf"];
@@ -673,8 +722,13 @@ Prepared prepareAudio(const Session &s, const Track &t, double rate, const Setti
         auto phase = v["phase"].toString();
         if (phase == "Auto")
             phase = v["autoPhase"].toString();
-        filter(p.audio, rate, v["hz"], slopeOf(v, hp), hp, !hp || phase != "Min");
+        filter(p.audio, rate, v["hz"], filterSlope(v, hp, settings.hpfOrder), hp, !hp || phase != "Min");
     }
+    if (settings.dcMode == "filter")
+        perSource([&](Audio &a, const Track &mic) {
+            if (enabled(mic.plan["dc"]))
+                for (auto &lane : a) filterDrift(lane, rate);
+        });
     if(stopBeforeZaoYinMen)return p;
     if (enabled(t.plan["zaoYinMen"])) {
         auto gate = value(t.plan["zaoYinMen"]);

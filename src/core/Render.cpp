@@ -1,4 +1,8 @@
 #include "Locale.h"
+#include <cstddef>
+#include <cstring>
+#include <exception>
+#include <limits>
 #include "XiaoGuoQiChuanJie.h"
 #include "Project.h"
 #include "DengHuaQi.h"
@@ -13,11 +17,14 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace qianzou {
 var clipListData(const std::vector<Clip> &clips) {
@@ -690,15 +697,23 @@ String projectList(const StringArray &files) {
 struct Publish {
     File scratch;
     std::vector<std::pair<File, File>> installed;
+    std::vector<std::pair<File, File>> renamed;
     bool complete = false;
     ~Publish() {
-        if (!complete)
+        if (!complete) {
             for (auto it = installed.rbegin(); it != installed.rend(); ++it) {
                 if (it->first.existsAsFile())
                     it->first.deleteFile();
                 if (it->second.existsAsFile())
                     it->second.moveFileTo(it->first);
             }
+            for (auto it = renamed.rbegin(); it != renamed.rend(); ++it)
+                it->second.moveFileTo(it->first);
+        }
+    }
+    void renameMedia(const File &from, const File &to) {
+        check(!to.exists() && from.moveFileTo(to), "Cannot rename " + from.getFileName());
+        renamed.emplace_back(from, to);
     }
     void move(const File &from, const File &to) {
         check(to.getParentDirectory().createDirectory().wasOk(), "Cannot create output folder");
@@ -775,7 +790,7 @@ RenderResult renderSession(const Session &session, const Review &input, const Se
                                previous.getProperty("alternative", "Original").toString() == alternative),
           "Destination belongs to another session");
     if (!report.exists())
-        for (auto name : {"Report/report.html", "Report/plan.yaml"})
+        for (auto name : {"Report/report.html", "Report/plan.yaml", "Report/mix.json"})
             check(!inside(root, name).exists(), "Unmanaged report already exists: " + String(name));
     std::map<String, var> old, current;
     std::map<String, RenderGroup> groups;
@@ -846,6 +861,7 @@ RenderResult renderSession(const Session &session, const Review &input, const Se
             "QianZou-M6-2|" + String((int)(envelope))+"|" + String(rate) + "|" + String(o.bits) + "|" + String((juce::int64)length) + "|" + String((juce::int64)padding);
         std::map<String, String> own, linked;
         if (projectStamp) formatKey += "|bwf" + String(projectStamp);
+        formatKey += "|dc=" + settings.dcMode + "|hpf=" + String(settings.hpfOrder);
         String strips;
         for (auto *t : tracks) {
             auto key = t->name + "|" + t->data["pcmHash"].toString() + "|" + juce::JSON::toString(t->plan, true);
@@ -1213,6 +1229,8 @@ RenderResult renderSession(const Session &session, const Review &input, const Se
     put(meta, "outputs", rows);
     put(meta, "rate", rate);
     put(meta, "lengthSamples", (juce::int64)length);
+    put(meta, "markers", sessionMarkers(review.music, review.mix));
+    put(meta, "gridLeadInSeconds", padding / (double)rate);
     auto deskState = review.mix.isObject() ? review.mix.clone() : object();
     // Copies can have channel entries before the miniMix has ever been opened.
     put(deskState, "opened", review.mix.getProperty("opened", review.mix.hasProperty("started")));
@@ -1304,11 +1322,9 @@ RenderResult renderSession(const Session &session, const Review &input, const Se
     put(meta, "lengthSamples", (juce::int64)length);
     put(meta, "quChuJingYinMode", o.quChuJingYinMode);
     put(meta, "quChuJingYinBaked", !editable || o.quChuJingYinMode != "Clips");
-    put(meta, "markers", sessionMarkers(review.music, review.mix));
     StringArray path;
     for (auto stage : processingPath)
         path.add(stage.key);
-    put(meta, "gridLeadInSeconds", padding / (double)rate);
     put(meta, "tempo", review.music["bpm"]);
     put(meta, "key", review.music["key"]);
     put(meta, "signalPath", var(path));
@@ -1436,7 +1452,14 @@ RenderResult renderSession(const Session &session, const Review &input, const Se
     }
     StringArray verbatim{attr(title)};for(auto& row:rows){verbatim.add(attr(row["output"]));verbatim.add(attr(row["sourceFile"]));}
     for(auto& name:writtenProjects)verbatim.add(attr(name));
-    write("Report/report.html", displayHtml(html+mixSheet(rows,deskState),verbatim));
+    if (o.htmlReport)
+        write("Report/report.html", displayHtml(html+mixSheet(rows,deskState),verbatim));
+    else if (auto priorHtml = inside(root, "Report/report.html"); priorHtml.existsAsFile() &&
+             (bool)previous.getProperty("htmlReport", true))
+        retire.emplace_back(priorHtml, scratch.getChildFile("previous.html"));
+    put(meta, "htmlReport", o.htmlReport);
+    put(mixValues, "sessionId", sessionId);
+    write("Report/mix.json", juce::JSON::toString(mixValues));
     write("Report/plan.yaml", juce::JSON::toString(meta));
     write("Report/report.json", juce::JSON::toString(meta));
     for (auto &t : review.tracks)
@@ -1478,12 +1501,35 @@ RenderResult renderSession(const Session &session, const Review &input, const Se
         progress(1);
     return result;
 }
-bool sendCuHun(const File &folder, const var &mix, String &error) {
+bool cuHunProjectsEdited(const File &folder, const var &manifest) {
+    if (auto *files = manifest["projectFiles"].getDynamicObject())
+        for (auto &p : files->getProperties()) {
+            auto name = p.value["path"].toString();
+            if (auto *written = manifest["writtenProjects"].getArray(); written && !written->contains(name)) continue;
+            if (File::createLegalFileName(name) != name) return true;
+            auto file = folder.getChildFile(name);
+            if (!file.existsAsFile() || juce::SHA256(file).toHexString() != p.value["hash"].toString()) return true;
+        }
+    if (!manifest["projectFiles"].isObject() && manifest["project"].toString().isNotEmpty()) {
+        auto name = manifest["project"].toString();
+        return File::createLegalFileName(name) != name ||
+               juce::SHA256(folder.getChildFile(name)).toHexString() != manifest["projectHash"].toString();
+    }
+    return false;
+}
+bool saveCuHun(const File &folder, const var &mix, bool sendLevels, String &error,
+               const std::function<bool()> &saveSession, const var &expectedManifest) {
     try {
         juce::InterProcessLock lock("QianZou-render-" + fileId(folder));
         check(lock.enter(0), "Render folder is busy");
         auto manifest = inside(folder, "Report/report.json");
         auto meta = juce::JSON::parse(manifest);
+        check(meta["outputs"].isArray(), "Missing render report");
+        if (expectedManifest.isObject())
+            check(juce::JSON::toString(expectedManifest) == juce::JSON::toString(meta),
+                  "The render changed. Reopen the Rough mix.");
+        if (mix.hasProperty("sessionId"))
+            check(mix["sessionId"] == meta["sessionId"], "Mix belongs to another session");
         String filename = meta["project"].toString();
         juce::TemporaryFile scratch(folder.getChildFile("mix-update"));
         auto staging = scratch.getFile();
@@ -1491,7 +1537,71 @@ bool sendCuHun(const File &folder, const var &mix, String &error) {
         std::vector<std::pair<File, File>> updates;
         std::map<File, String> guards;
         auto history = meta["projectFiles"].isObject() ? meta["projectFiles"].clone() : object();
-        if (filename.isNotEmpty()) {
+        auto desk = copyObject(meta["desk"]);
+        if (sendLevels) {
+            put(desk, "channels", mix["channels"]);
+            put(desk, "master", mix["master"]);
+        }
+        auto parts = mix["parts"];
+        auto oldParts = meta["markers"];
+        bool markersChanged = parts.isArray() && parts.size() != oldParts.size();
+        for (int i = 0; i < parts.size() && !markersChanged; ++i)
+            markersChanged = std::abs(double(parts[i]["at"]) - double(oldParts[i]["at"])) > 1.e-9 ||
+                             parts[i]["name"] != oldParts[i]["name"] || parts[i]["id"] != oldParts[i]["id"];
+        if (markersChanged) {
+            put(meta, "markers", parts);
+            put(desk, "markers", parts);
+            put(desk, "markersEdited", true);
+            desk.getDynamicObject()->removeProperty("markerBasis");
+        }
+        std::vector<std::pair<File, File>> media;
+        std::map<String, String> headings;
+        for (auto &row : *meta["outputs"].getArray()) {
+            if (row["reference"]) continue;
+            auto id = row["original"].toString(), oldName = row["output"].toString();
+            auto name = mix["channels"].getProperty(id, {})["output"].toString();
+            if (name.isEmpty() || name == oldName) continue;
+            check(safeName(name) == name && !name.containsAnyOf("\r\n\t"), "Invalid WAV name");
+            auto oldPath = row["path"].toString(), newPath = "Audio/" + name + ".wav";
+            check(oldPath == "Audio/" + safeName(oldName) + ".wav", "Unexpected rendered WAV path");
+            auto from = inside(folder, oldPath), to = inside(folder, newPath);
+            check(from.existsAsFile(), "WAV name is already in use or the source is missing");
+            media.emplace_back(from, to);
+            put(row, "output", name);
+            put(row, "path", newPath);
+            auto channels = copyObject(desk["channels"]);
+            auto channel = copyObject(channels.getProperty(id, {}));
+            put(channel, "output", name);
+            put(channels, id, channel);
+            put(desk, "channels", channels);
+            headings.emplace(oldName, name);
+            if (auto *timeline = meta["projectTimeline"].getArray())
+                for (auto &item : *timeline)
+                    if (item["original"].toString() == id && item["path"].toString() == oldPath) {
+                        put(item, "output", name);
+                        put(item, "path", newPath);
+                        if (item["dawPath"].toString() == oldPath) put(item, "dawPath", newPath);
+                    }
+        }
+        bool structural = markersChanged || !media.empty();
+        check(!structural || meta["projectTimeline"].isArray() ||
+              (meta["writtenProjects"].size() == 0 && filename.isEmpty()),
+              "Render the session again to update track names or markers in this project");
+        auto mixStage = staging.getChildFile("mix.json");
+        auto savedMix = copyObject(mix);
+        put(savedMix, "sessionId", meta["sessionId"]);
+        check(saveJson(mixStage, savedMix), "Cannot stage Rough mix");
+        Publish tx{staging};
+        auto finish = [&] {
+            tx.move(mixStage, inside(folder, "Report/mix.json"));
+            check(!saveSession || saveSession(), "Cannot save session changes");
+            tx.complete = true;
+        };
+        if (!sendLevels && !structural) {
+            finish();
+            return true;
+        }
+        if (filename.isNotEmpty() && !structural) {
             check(filename.endsWithIgnoreCase(".rpp") && File::createLegalFileName(filename) == filename,
                   "No rendered Reaper project");
             auto f = inside(folder, filename);
@@ -1589,9 +1699,6 @@ bool sendCuHun(const File &folder, const var &mix, String &error) {
             guards[f] = fingerprint;
             updates.emplace_back(projectFile, f);
         }
-        auto desk = meta["desk"].isObject() ? meta["desk"].clone() : object();
-        put(desk, "channels", mix["channels"]);
-        put(desk, "master", mix["master"]);
         auto list = meta["writtenProjects"];
         StringArray names;
         if (auto *rows = meta["projectTimeline"].getArray()) {
@@ -1611,15 +1718,25 @@ bool sendCuHun(const File &folder, const var &mix, String &error) {
             for (int i = 0; i < list.size(); ++i) {
                 auto name = list[i].toString();
                 auto ext = name.fromLastOccurrenceOf(".", true, false);
-                if (ext != ".aaf" && ext != ".als" && ext != ".dawproject") {
+                if (ext != ".aaf" && ext != ".als" && ext != ".dawproject" &&
+                    !(structural && (ext == ".rpp" || ext == ".xml" || ext == ".mid"))) {
                     names.add(name);
                     continue;
                 }
-                auto logical = folder.getFileName() + ext;
+                auto logical = folder.getFileName() + (ext == ".xml" ? " - tiaoPingQi.xml" : ext);
                 auto dest = projectTarget(folder, logical, history.getProperty(logical, {}), true);
                 guards[dest] = dest.existsAsFile() ? juce::SHA256(dest).toHexString() : String{};
                 auto tmp = staging.getChildFile("mix" + ext);
-                if (ext == ".aaf")
+                if (ext == ".rpp") {
+                    check(tmp.replaceWithText(project(*rows, meta["panLaw"], song.duration, desk,
+                              meta["projectMusic"], meta["gridLeadInSeconds"], song), false, false, "\n"),
+                          "Cannot stage Reaper project");
+                    put(meta, "project", dest.getFileName());
+                } else if (ext == ".xml")
+                    writeTrackArchive(tmp, song);
+                else if (ext == ".mid")
+                    writeProjectMidi(tmp, song);
+                else if (ext == ".aaf")
                     writeAaf(tmp, song);
                 else if (ext == ".als")
                     writeLiveSet(tmp, song);
@@ -1627,11 +1744,12 @@ bool sendCuHun(const File &folder, const var &mix, String &error) {
                     writeDawProject(tmp, dawSong);
                 updates.emplace_back(tmp, dest);
                 names.add(dest.getFileName());
-                rememberProject(history, logical, dest.getFileName(), tmp);
+                auto hash = rememberProject(history, logical, dest.getFileName(), tmp);
+                if (ext == ".rpp") put(meta, "projectHash", hash);
             }
             put(meta, "writtenProjects", var(names));
         }
-        check(!updates.empty(), "No rendered DAW project to update");
+        check(!updates.empty() || (structural && list.size() == 0 && filename.isEmpty()), "No rendered DAW project to update");
         put(meta, "projectFiles", history);
         put(meta, "desk", desk);
         auto info = staging.getChildFile("report");
@@ -1640,12 +1758,27 @@ bool sendCuHun(const File &folder, const var &mix, String &error) {
         check(info.copyFileTo(plan), "Cannot stage updated render plan");
         auto htmlFile = inside(folder, "Report/report.html"), htmlStage = scratch.getFile().getChildFile("html");
         auto html = htmlFile.loadFileAsString();
+        for (int at = 0; !headings.empty();) {
+            int start = html.indexOf(at, "<section><h2>");
+            if (start < 0) break;
+            start += 13;
+            int end = html.indexOf(start, "</h2>");
+            if (end < 0) break;
+            at = end;
+            for (auto &[oldName, name] : headings)
+                if (html.substring(start, end) == attr(oldName)) {
+                    auto escaped = attr(name);
+                    html = html.replaceSection(start, end-start, escaped);
+                    at = start + escaped.length();
+                    break;
+                }
+        }
         auto listStart = html.indexOf("<section id='project-files'>");
         auto listEnd = listStart >= 0 ? html.indexOf(listStart, "</section>") : -1;
         if (!names.isEmpty() && listEnd >= 0)
             html = html.replaceSection(listStart, listEnd + 10 - listStart, displayHtml(projectList(names),names));
         StringArray trackNames;for(auto& r:*meta["outputs"].getArray())trackNames.add(attr(r["output"]));
-        auto sheet = displayHtml(mixSheet(meta["outputs"], mix),trackNames);
+        auto sheet = displayHtml(mixSheet(meta["outputs"], desk),trackNames);
         auto begin = html.indexOf("<section id='qianzou-mix'>");
         String endTag = "<!-- end qianzou-mix -->";
         auto end = begin >= 0 ? html.indexOf(begin, endTag) : -1;
@@ -1653,8 +1786,13 @@ bool sendCuHun(const File &folder, const var &mix, String &error) {
             html = html.replaceSection(begin, end + endTag.length() - begin, sheet);
         else
             html += sheet;
-        check(htmlStage.replaceWithText(html, false, false, nullptr), "Cannot stage mix sheet");
-        Publish tx{scratch.getFile()};
+        bool writeHtml = meta.getProperty("htmlReport", htmlFile.existsAsFile());
+        if (writeHtml) check(htmlStage.replaceWithText(html, false, false, nullptr), "Cannot stage mix sheet");
+        // Stage every old name first, including case-only renames and swaps.
+        for (size_t i = 0; i < media.size(); ++i)
+            tx.renameMedia(media[i].first, staging.getChildFile("stem-" + String((juce::int64)i)));
+        for (size_t i = 0; i < media.size(); ++i)
+            tx.renameMedia(staging.getChildFile("stem-" + String((juce::int64)i)), media[i].second);
         for (auto &[tmp, dest] : updates) {
             check((dest.existsAsFile() ? juce::SHA256(dest).toHexString() : String{}) == guards.at(dest),
                   "Project changed while sending the mix");
@@ -1662,13 +1800,16 @@ bool sendCuHun(const File &folder, const var &mix, String &error) {
         }
         tx.move(plan,inside(folder,"Report/plan.yaml"));
         tx.move(info, manifest);
-        tx.move(htmlStage, htmlFile);
-        tx.complete = true;
+        if (writeHtml) tx.move(htmlStage, htmlFile);
+        finish();
         return true;
     } catch (const std::exception &e) {
         error = String::fromUTF8(e.what());
         return false;
     }
+}
+bool sendCuHun(const File &folder, const var &mix, String &error) {
+    return saveCuHun(folder, mix, true, error);
 }
 std::vector<StemAudio> renderMixGroup(const Session &s, const Review &r, const Track &t, const Settings &prefs,
                                       int rate, const Cancel &cancel) {

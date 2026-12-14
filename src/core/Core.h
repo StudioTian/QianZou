@@ -1,5 +1,8 @@
 #pragma once
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <cstddef>
+#include <initializer_list>
+#include <utility>
 #include <juce_cryptography/juce_cryptography.h>
 #include <array>
 #include <atomic>
@@ -23,7 +26,7 @@ using StageProgress = std::function<void(AnalysisStage, int, int, const String &
 inline String operator""_js(const char *text, std::size_t) { return String(juce::CharPointer_UTF8(text)); }
 // Early builds persisted UTF-8 bytes as individual characters in type names and warning keys.
 inline String legacyLabel(const String &label) { return String(juce::CharPointer_ASCII(label.toRawUTF8())); }
-inline constexpr int ANALYSIS_VERSION = 8;
+inline constexpr int ANALYSIS_VERSION = 9;
 inline constexpr double silenceDb = -160.0;
 inline double powerDb(double p) { return p > 1.0e-16 ? 10.0 * std::log10(p) : silenceDb; }
 inline var object() { return new juce::DynamicObject(); }
@@ -48,6 +51,8 @@ struct Settings {
     int maxDepth = 4;
     bool summary = true;
     String humMethod = "subtract";
+    String dcMode = "auto";
+    int hpfOrder = 4;
     double maxBoost = 24;
     double panLaw = -3, vuZero = -18;
     int vuMs = 300, mixRate = 0, mixBits = 0, mp3Kbps = 320;

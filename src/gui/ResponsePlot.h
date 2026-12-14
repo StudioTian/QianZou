@@ -1,9 +1,14 @@
 #pragma once
 #include "PlanControls.h"
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <functional>
+#include <vector>
 namespace qianzou::ui {
 class ResponsePlot final : public juce::Component, public juce::SettableTooltipClient {
   public:
-    ResponsePlot(Style &s, bool clipping) : style(s), clip(clipping) {
+    ResponsePlot(Style &s, bool clipping, int order) : style(s), clip(clipping), hpfOrder(order) {
         setTooltip(clip ? "Diagonal: unchanged input. Solid curve: selected character."
                         : "Drag a tone point vertically for gain, Ctrl-drag for frequency. Scroll Mid for width "
                           "or a filter for slope.");
@@ -106,7 +111,7 @@ class ResponsePlot final : public juce::Component, public juce::SettableTooltipC
         for (int i = 0; i < a.getWidth(); ++i) {
             auto px = a.getX() + i;
             double hz = freq(px);
-            float py = (float)y(combinedResponse(*track, hz));
+            float py = (float)y(combinedResponse(*track, hz, hpfOrder));
             if (i)
                 curve.lineTo((float)px, py);
             else
@@ -141,7 +146,7 @@ class ResponsePlot final : public juce::Component, public juce::SettableTooltipC
                     for (int i = -20; i <= 20; ++i) {
                         double f = hz * std::exp2(width * i / 10.);
                         float px = (float)x(f),
-                              py = (float)y(combinedResponse(*track, f) - cut * std::exp(-.5 * i * i / 43.));
+                              py = (float)y(combinedResponse(*track, f, hpfOrder) - cut * std::exp(-.5 * i * i / 43.));
                         if (i == -20)
                             envelope.startNewSubPath(px, py);
                         else
@@ -223,6 +228,7 @@ class ResponsePlot final : public juce::Component, public juce::SettableTooltipC
     friend class SnapshotCapture;
     Style &style;
     bool clip;
+    int hpfOrder;
     String drag;
     double initial = 0;
     juce::Point<float> start;
@@ -254,7 +260,7 @@ class ResponsePlot final : public juce::Component, public juce::SettableTooltipC
         bool filter = k == "hpf" || k == "lpf";
         double hz = filter ? (double)value(track->plan[juce::Identifier(k)])["hz"]
                            : (double)value(track->plan["dengHuaQi"])[juce::Identifier(k + "Hz")];
-        return {(float)x(hz), (float)y(combinedResponse(*track, std::max(20., hz)))};
+        return {(float)x(hz), (float)y(combinedResponse(*track, std::max(20., hz), hpfOrder))};
     }
     String nearest(juce::Point<float> pos) const {
         if (!track || clip)

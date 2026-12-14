@@ -1,5 +1,6 @@
 #pragma once
 #include "Processing.h"
+#include <vector>
 #include <array>
 #include <map>
 
@@ -30,7 +31,7 @@ bool analyseMusic(Session &, Review &, const Settings &, const var &state, const
                   bool cacheOnly = false, const StageProgress &progress = {});
 var measureDuiQi(const std::vector<double> &reference, const std::vector<double> &mic, double rate,
                      bool rotate);
-void applyMicDuiQi(Audio &, double rate, const var &parameters);
+void applyMicDuiQi(Audio &, double rate, const var &parameters, bool applyPolarity = true);
 var vocalEvents(const std::vector<double> &envelope, double hop);
 var vocalMap(const var &events, const var &guide, double amount, double toleranceMs);
 double mappedTime(double time, const var &map, bool inverse = false);

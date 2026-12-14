@@ -1,4 +1,7 @@
 #include "XiaoGuoQiChuanJie.h"
+#include <cstddef>
+#include <utility>
+#include <vector>
 #include "HunYinQi.h"
 #include <algorithm>
 #include <cmath>
@@ -138,9 +141,10 @@ void insertCopies(Review &r, const var &state) {
                 else
                     c.plan.getDynamicObject()->removeProperty(key);
             }
-            for (auto stage : processingPath) {
-                String k = stage.key;
-                if (k == "duiQi" || (c.fxCopy && k != "kuanDu" && k != "xiaoGuoQiChuanJie"))
+            StringArray operations{"quLouYin"};
+            for (auto stage : processingPath) operations.add(stage.key);
+            for (const auto &k : operations) {
+                if (k == "format" || k == "dc" || k == "duiQi" || (c.fxCopy && k != "kuanDu" && k != "xiaoGuoQiChuanJie"))
                     continue;
                 if (!entry.hasProperty(k) && k != "kuanDu")
                     continue;

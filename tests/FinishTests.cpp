@@ -1,4 +1,11 @@
 #include "core/TiaoPingQi.h"
+#include <cstddef>
+#include <memory>
+#include <stdexcept>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
 #include "core/RenderMedia.h"
 #include <algorithm>
 #include <cmath>
@@ -67,6 +74,86 @@ int finishTests(const File &root) {
             throw std::runtime_error(("M6: " + msg).toStdString());
         ++count;
     };
+    {
+        auto dir = root.getChildFile("filter and pair order");
+        check(dir.createDirectory().wasOk(), "Create filter fixture");
+        Session session{dir};
+        session.trackRoot = dir;
+        Settings settings;
+        Track t;
+        t.name = "Drift.wav";
+        t.plan = object();
+        auto enable = [](Track &track, const char *key) {
+            auto op = object(), v = object();
+            put(v, "enabled", true);
+            put(op, "value", v);
+            put(track.plan, key, op);
+            return v;
+        };
+        auto dc = enable(t, "dc");
+        Signal source(8 * sr);
+        for (size_t i = 0; i < source.size(); ++i)
+            source[i] = .06 + .03 * std::sin(tau * .5 * i/sr) + .08 * std::sin(tau * 100 * i/sr);
+        auto file = dir.getChildFile(t.name);
+        wave(file, source);
+        check(double(analyse(file, dir.getChildFile("cache"))["dcDrift"]) > .02, "Measure slow DC drift");
+        auto run = [&] { return prepareAudio(session, t, sr, settings, true).audio[0]; };
+        auto automatic = run();
+        settings.dcMode = "mean";
+        check(automatic == run(), "Auto subtracts mean without filtering drift");
+        settings.dcMode = "off";
+        auto dry = read(file);
+        check(run() == dry && std::abs(dry[sr]-automatic[sr]-.06) < 1.e-5, "Off preserves the measured offset");
+        settings.dcMode = "filter";
+        auto wet = run();
+        auto projection = [&](double hz, bool cosine) {
+            double sum = 0;
+            for (int i = 2*sr; i < 6*sr; ++i)
+                sum += wet[i] * (cosine ? std::cos(tau*hz*i/sr) : std::sin(tau*hz*i/sr));
+            return sum / (2*sr);
+        };
+        check(std::abs(projection(.5, false)) < .005 && std::abs(projection(100, false)-.08) < .0001 &&
+              std::abs(projection(.5, true)) < 1.e-5, "Drift filter rejects subsonic drift with zero phase");
+        put(dc, "enabled", false);
+        check(run() == dry, "Per-track DC bypass overrides filter mode");
+        auto hp = enable(t, "hpf");
+        put(hp, "hz", 200.);
+        put(hp, "phase", "Min");
+        for (int order : {1, 2, 4}) {
+            settings.hpfOrder = order;
+            for (String option : {"A", "B"}) {
+                put(hp, "option", option);
+                auto expected = Audio{dry};
+                filter(expected, sr, 200., option == "A" ? 12 : order*12, true, false);
+                check(run() == expected[0], "A/B use the same cutoff and selected HPF order");
+            }
+        }
+        put(hp, "slope", 18);
+        auto manual = Audio{dry};
+        filter(manual, sr, 200., 18, true, false);
+        check(run() == manual[0], "Explicit HPF slope overrides global order");
+        Signal shortMic(sr/8);
+        shortMic.back() = .5;
+        wave(dir.getChildFile("Short.wav"), shortMic);
+        Track partner;
+        partner.plan = object();
+        auto align = enable(partner, "duiQi");
+        put(align, "ms", 10.);
+        put(align, "invert", true);
+        t.plan = object();
+        put(t.plan, "joinTrack", "Short.wav");
+        put(t.plan, "joinPlan", partner.plan);
+        put(t.plan, "joinGain", .5);
+        auto pair = prepareAudio(session, t, sr, settings, true).audio;
+        check(pair.size() == 2 && pair[0] == dry && pair[1].size() == dry.size() &&
+              std::abs(pair[1][shortMic.size()-1+sr/100] + .25) < 1.e-6,
+              "Pair formation preserves the short mic's inverted, level-matched hit after Align");
+        StringArray path;
+        for (auto stage : processingPath) path.add(stage.key);
+        check(path[0] == "format" && path[1] == "hum" && path[2] == "duiQi" &&
+              path.indexOf("dc") == path.indexOf("lpf")+1 && !path.contains("quLouYin"),
+              "Displayed processing order and independent bleed control");
+    }
     const size_t frames = sr * 4;
     Signal voice(frames), beat(frames);
     for (size_t i = 0; i < frames; ++i) {
@@ -339,6 +426,19 @@ int finishTests(const File &root) {
     prepareCuHunSection(folder, manifest, [&](auto s) { cuHunSection = s; }, {}, {});
     auto renderedTracks = cuHunTracks(manifest, r);
     auto desk = cuHunDesk(renderedTracks, manifest, {});
+    auto firstMix = juce::JSON::parse(folder.getChildFile("Report/mix.json"));
+    {
+        auto uiFolder = root.getChildFile("Rough editor").getChildFile(folder.getFileName());
+        check(folder.copyDirectoryTo(uiFolder), "Copy Rough mix UI fixture");
+        juce::ChildProcess process;
+        check(process.start({File::getSpecialLocation(File::currentExecutableFile).getFullPathName(),
+                        "--rough-mix", uiFolder.getFullPathName()}), "Launch Rough mix UI checks");
+        auto log = process.readAllProcessOutput();
+        check(process.waitForProcessToFinish(5000) && process.getExitCode() == 0, "Rough mix UI actions: " + log);
+    }
+    check(firstMix["sessionId"] == manifest["sessionId"] &&
+          juce::JSON::toString(firstMix["channels"]) == juce::JSON::toString(manifest["desk"]["channels"]) &&
+          !cuHunLevelsChanged(firstMix, cuHunState(desk)), "Render writes the actual faders and pan to Report/mix.json");
     check(desk.channels.size() == 2 && desk.stretch.length == dry.size() / (double)sr, "whole rendered desk");
     for (auto &c : desk.channels)
         check(c.db == 0. && (double)manifest["desk"]["channels"][juce::Identifier(c.id)]["db"] == 0.,
@@ -379,6 +479,7 @@ int finishTests(const File &root) {
     channel->pan = .37;
     desk.master = -2;
     auto mix = cuHunState(desk);
+    check(cuHunLevelsChanged(firstMix, mix), "Changed Rough mix levels qualify for Send on Save");
     auto restored = cuHunDesk(renderedTracks, manifest, mix);
     check(std::any_of(restored.channels.begin(), restored.channels.end(),
                       [&](auto &c) { return c.id == vocal->name && c.mute && c.pan == .37 && c.db == -4; }) &&
@@ -388,11 +489,56 @@ int finishTests(const File &root) {
                                        false);
     project.replaceWithText(rpp, false, false, nullptr);
     String error;
+    auto beforeSend = juce::SHA256(project);
+    check(saveCuHun(folder, mix, false, error) && juce::SHA256(project) == beforeSend &&
+          !cuHunLevelsChanged(juce::JSON::parse(folder.getChildFile("Report/mix.json")), mix),
+          "Save mix only updates mix.json independently of DAW faders");
+    check(cuHunProjectsEdited(folder, manifest), "Detect external DAW edits before updating");
     check(sendCuHun(folder, mix, error), "send mix: " + error);
     rpp = project.loadFileAsString();
     check(rpp.contains("CUSTOMCOLOR 198392") && rpp.contains("VOLPAN 0.234567 0.456789") &&
               rpp.contains("0.370000") && rpp.contains("MUTESOLO 1 0"),
           "send preserves unrelated REAPER edit and sets channel values");
+    {
+        auto metaFile = folder.getChildFile("Report/report.json");
+        auto current = juce::JSON::parse(metaFile);
+        auto editable = cuHunDesk(cuHunTracks(current, r), current, mix);
+        auto part = editable.addPart(editable.renderLeadIn + .61, {}, true);
+        editable.movePart(part, editable.renderLeadIn + .75, true);
+        editable.parts[part].name = "Middle eight";
+        auto oldRow = rowFor(current, editable.channels[0].id);
+        auto oldFile = folder.getChildFile(oldRow["path"].toString());
+        auto audioHash = juce::SHA256(oldFile);
+        auto name = renameCuHunChannel(editable, 0, editable.channels.at(1).output);
+        check(name.endsWith("_2"), "Resolve duplicate output name on the Rough desk");
+        editable.channels[0].db = -19.;
+        auto edits = cuHunState(editable);
+        auto newFile = folder.getChildFile("Audio/" + name + ".wav");
+        check(!saveCuHun(folder, edits, false, error, [] { return false; }) &&
+              oldFile.existsAsFile() && !newFile.exists() && juce::SHA256(oldFile) == audioHash,
+              "Failed session save restores the original stem and projects");
+        check(saveCuHun(folder, edits, false, error), "Save Rough mix marker and tape edits: " + error);
+        auto updated = juce::JSON::parse(metaFile);
+        auto updatedRow = rowFor(updated, editable.channels[0].id);
+        auto reaper = folder.getChildFile(updated["project"].toString()).loadFileAsString();
+        String dawXml;
+        for (const auto &projectName : *updated["writtenProjects"].getArray()) {
+            if (!projectName.toString().endsWith(".dawproject")) continue;
+            juce::ZipFile daw(folder.getChildFile(projectName.toString()));
+            const int xml = daw.getIndexOfFileName("project.xml");
+            if (xml >= 0)
+                if (std::unique_ptr<juce::InputStream> stream{daw.createStreamForEntry(xml)})
+                    dawXml = stream->readEntireStreamAsString();
+        }
+        check(!oldFile.exists() && juce::SHA256(newFile) == audioHash && updatedRow["output"].toString() == name &&
+              reaper.contains("Audio/" + name + ".wav") && reaper.contains("Middle eight") &&
+              reaper.contains(String(editable.parts[part].at, 9)), "Rename WAV and rewrite project on rendered timeline");
+        check(dawXml.contains(name) && dawXml.contains("Middle eight"), "DAWproject carries the renamed channel and marker");
+        auto recall = cuHunDesk(cuHunTracks(updated, r), updated, juce::JSON::parse(folder.getChildFile("Report/mix.json")));
+        check(recall.parts[part].name == "Middle eight" && std::abs(recall.parts[part].at - editable.parts[part].at) < 1.e-9 &&
+              recall.channels[0].db == -19. && double(updated["desk"]["channels"].getProperty(editable.channels[0].id, {})["db"]) != -19.,
+              "Marker and name rewrite retains the DAW balance when fader Send is declined");
+    }
     render.levelEnvelope = false;
     render.destination = root.getChildFile("M6 printed");
     auto printedFolder = renderSession(session, r, settings, render).folder;
