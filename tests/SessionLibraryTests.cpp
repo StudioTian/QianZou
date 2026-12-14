@@ -146,9 +146,11 @@ int sessionLibraryTests(const File &temp) {
     for (String theme : {"Ink", "Air", "Graphite", "Cream"}) {
         style.apply(theme);
         auto dot = [&](int row) {
-            juce::Image image(juce::Image::ARGB, 458, 44, true);
-            juce::Graphics graphics(image);
-            model->paintListBoxItem(row, graphics, 458, 44, false);
+            juce::Image image(juce::Image::ARGB, 458, 44, true, juce::SoftwareImageType{});
+            {
+                juce::Graphics graphics(image);
+                model->paintListBoxItem(row, graphics, 458, 44, false);
+            }
             return image.getPixelAt(12, 22);
         };
         auto green = dot(0);
