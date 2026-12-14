@@ -3,33 +3,33 @@
 #include "Core.h"
 #include "Music.h"
 #include "RenderMedia.h"
+#include "SessionLibrary.h"
 #include <latch>
 #include <set>
 
 namespace qianzou {
-File stateFile(const Settings &s, const Session &session) {
-    return s.home.getChildFile("state").getChildFile(fileId(session.source) + ".json");
-}
 bool saveState(const File& file,const var& state){
     auto saved=object();if(auto* obj=state.getDynamicObject())for(auto& p:obj->getProperties())
         if(p.name!=juce::Identifier("xiaoGuoQiChuanJieLibrary"))put(saved,p.name,p.value);
     return saveJson(file,saved);
 }
-var readState(const Settings &s, const Session &session) {
+var readState(const Settings &s, const Session &source) {
+    auto session = source;
+    if (session.decisionId.isEmpty()) sessionEntry(s, session).bind(session);
     auto state = juce::JSON::parse(stateFile(s, session));
     if (!state.isObject())
         state = object();
     auto location = juce::JSON::parse(stateFile(s, session).withFileExtension(".render.json"));
     if (location.hasProperty("folder")) put(state, "lastRenderFolder", location["folder"]);
     auto profile = juce::JSON::parse(s.home.getChildFile("workflow.json"));
-    if (profile.isObject()) {
+    if (profile.isObject() && session.alternative.isEmpty() && session.decisionId == "original") {
         auto cfg = state["sessionOptions"].clone();
         if (!cfg.isObject())
             cfg = object();
         for (auto key : {"preset", "format"})
-            if (profile.hasProperty(key))
+            if (profile.hasProperty(key) && !cfg.hasProperty(key))
                 put(cfg, key, profile[key]);
-        if (profile.hasProperty("destination")) {
+        if (profile.hasProperty("destination") && !cfg["render"].hasProperty("destination")) {
             if (!state.hasProperty("lastRenderFolder")) {
                 auto existing = renderedFolder(session, state);
                 if (existing != File{}) put(state, "lastRenderFolder", existing.getFullPathName());

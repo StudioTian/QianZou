@@ -14,6 +14,9 @@ void Workbench::libraryMenu() {
     menu.addItem("Rescan", settings.library != File{}, false, [self] {
         if (self) self->startScan(false);
     });
+    menu.addSeparator();
+    menu.addItem(TRANS("Open session…"_js), [self] { if (self) self->portableSession(false); });
+    menu.addItem(TRANS("Save session…"_js), hasSession(), false, [self] { if (self) self->portableSession(true); });
     juce::PopupMenu restore;
     auto source = opened.session.source;
     for (auto &t : opened.result.tracks)

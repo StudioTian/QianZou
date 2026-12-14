@@ -65,8 +65,9 @@ void EditorPanel::paint(Graphics &g) {
     g.fillAll(ctx.style.bg);
     auto box = getLocalBounds().reduced(20);
     caption(g, pageTitle(page), box.removeFromTop(42), ctx.style.ink, 27, true);
-    auto text = page == Page::presets ? String("Type and version settings") : ctx.session.source.getFileName();
-    caption(g, text, box.removeFromTop(20), ctx.style.muted, 14);
+    auto text = page == Page::presets ? String("Type and version settings") : ctx.session.title(true);
+    caption(g, text, box.removeFromTop(20), ctx.style.muted, 14, false, Justification::centredLeft,
+            false, page != Page::presets);
     g.setColour(ctx.style.line);
     g.drawHorizontalLine(getHeight() - 58, 16, (float)getWidth() - 16);
 }

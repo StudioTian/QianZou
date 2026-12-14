@@ -665,6 +665,7 @@ void analysisTests(const File &root) {
 }
 } // namespace
 int musicTests(const File &);
+int sessionLibraryTests(const File &);
 int finishTests(const File &);
 int dengHuaQiTests(const File &);
 int soundTests(const File&);
@@ -707,6 +708,12 @@ int main(int argc,char **argv) {
         juce::TemporaryFile fixture(
             File::getSpecialLocation(File::tempDirectory).getChildFile("qianzou-test-fixture"));
         require(fixture.getFile().createDirectory().wasOk(), "Create private fixture directory");
+        if (argc == 2 && std::string_view(argv[1]) == "--session-management") {
+            testDiagnostics::begin("session management");
+            auto passed = sessionLibraryTests(fixture.getFile());
+            std::cout << passed << " session management checks passed\n";
+            return 0;
+        }
         testDiagnostics::begin("Mixer stress fixture");
         if(argc>1 && std::string_view(argv[1])=="--mixer-case") {
             checks += qianzou::ui::mixerStressChecks(fixture.getFile(), argc>2 ? String(argv[2]) : String{});
@@ -724,6 +731,7 @@ int main(int argc,char **argv) {
         suite("M10", m10Tests);
         suite("sound", soundTests);
         suite("locale layout", localeLayoutTests);
+        suite("session management", sessionLibraryTests);
         suite("FX chains", xiaoGuoQiChuanJieTests);
         suite("project finishing", finishTests);
         testDiagnostics::begin("classifier");

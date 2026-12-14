@@ -59,7 +59,7 @@ endif()
 
 juce_add_binary_data(qianzou_resources SOURCES resources/es.txt resources/zh-Hant.txt resources/Apache2.txt)
 add_library(qianzou_core STATIC src/core/Locale.cpp src/core/Library.cpp src/core/Classifier.cpp src/core/Yamnet.cpp src/core/SoundTypes.cpp src/core/Music.cpp src/core/Notes.cpp src/core/DuiQi.cpp src/core/DengHuaQi.cpp src/core/TiaoPingQi.cpp src/core/XiaoGuoQiChuanJie.cpp src/core/Copies.cpp src/core/RenderMedia.cpp
-    src/core/Analysis.cpp src/core/Session.cpp src/core/Plan.cpp src/core/Processing.cpp src/core/Render.cpp src/core/Project.cpp src/core/ProjectXml.cpp src/core/LiveSet.cpp src/core/CompoundFile.cpp src/core/Aaf.cpp src/core/HunYinQi.cpp src/core/HunYinQiAudio.cpp src/core/HunYinQiPages.cpp)
+    src/core/Analysis.cpp src/core/Session.cpp src/core/SessionLibrary.cpp src/core/Plan.cpp src/core/Processing.cpp src/core/Render.cpp src/core/Project.cpp src/core/ProjectXml.cpp src/core/LiveSet.cpp src/core/CompoundFile.cpp src/core/Aaf.cpp src/core/HunYinQi.cpp src/core/HunYinQiAudio.cpp src/core/HunYinQiPages.cpp)
 target_sources(qianzou_core PRIVATE src/core/BaoHeQi.cpp src/core/Ai.cpp)
 target_include_directories(qianzou_core PUBLIC src "${juce_SOURCE_DIR}/modules")
 target_compile_definitions(qianzou_core PUBLIC JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
@@ -77,7 +77,7 @@ elseif(TARGET PkgConfig::CURL)
     endif()
 endif()
 
-add_library(qianzou_gui STATIC src/gui/Workbench.cpp src/gui/XiaoGuoQiChuanJieEditor.cpp src/gui/Actions.cpp src/gui/Editors.cpp src/gui/MusicEditors.cpp src/gui/DengHuaQiEditors.cpp src/gui/TiaoPingQiEditor.cpp src/gui/ProcessingActions.cpp src/gui/HunYinQiPanel.cpp src/gui/HunYinQiPlayer.cpp src/gui/HunYinQiExport.cpp)
+add_library(qianzou_gui STATIC src/gui/Workbench.cpp src/gui/XiaoGuoQiChuanJieEditor.cpp src/gui/Actions.cpp src/gui/SessionActions.cpp src/gui/Editors.cpp src/gui/MusicEditors.cpp src/gui/DengHuaQiEditors.cpp src/gui/TiaoPingQiEditor.cpp src/gui/ProcessingActions.cpp src/gui/HunYinQiPanel.cpp src/gui/HunYinQiPlayer.cpp src/gui/HunYinQiExport.cpp)
 target_link_libraries(qianzou_gui PUBLIC qianzou_core PRIVATE juce::juce_gui_basics juce::juce_audio_devices)
 target_sources(qianzou_gui PRIVATE src/gui/AiPanel.cpp src/gui/Fonts.cpp)
 target_include_directories(qianzou_gui PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -114,7 +114,7 @@ if(WIN32)
 endif()
 
 juce_add_console_app(qianzou_tests PRODUCT_NAME qianzou_tests NEEDS_CURL ${qianzou_curl})
-target_sources(qianzou_tests PRIVATE tests/Main.cpp tests/SoundTests.cpp tests/LocaleLayoutTests.cpp tests/XiaoGuoQiChuanJieTests.cpp tests/ProjectTests.cpp tests/MusicTests.cpp tests/DengHuaQiTests.cpp tests/FinishTests.cpp tests/ProcessingTests.cpp tests/HunYinQiTests.cpp)
+target_sources(qianzou_tests PRIVATE tests/Main.cpp tests/SessionLibraryTests.cpp tests/SoundTests.cpp tests/LocaleLayoutTests.cpp tests/XiaoGuoQiChuanJieTests.cpp tests/ProjectTests.cpp tests/MusicTests.cpp tests/DengHuaQiTests.cpp tests/FinishTests.cpp tests/ProcessingTests.cpp tests/HunYinQiTests.cpp)
 target_link_libraries(qianzou_tests PRIVATE qianzou_gui)
 target_sources(qianzou_tests PRIVATE tests/M10Tests.cpp tests/HunYinQiStressTests.cpp tests/TestDiagnostics.cpp)
 target_compile_definitions(qianzou_tests PRIVATE QIANZOU_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")

@@ -115,7 +115,11 @@ class Workbench final : public juce::Component, private juce::Timer {
     void startScan(bool showPicker);
     void chooseLibrary();
     void showPicker();
-    void open(const File &);
+    bool readyForSessionChange();
+    void manageSession(Session, SessionAction, int);
+    void applySessionAction(const Session &, SessionAction, int, String = {});
+    void portableSession(bool saveFile);
+    void open(const File &, bool refreshMusic = false);
     void openLast();
     void startAnalysis();
     void selectTrack(const String &);

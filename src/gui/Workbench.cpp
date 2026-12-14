@@ -287,8 +287,10 @@ void Workbench::showPicker() {
         chooseLibrary();
         return;
     }
-    auto panel = std::make_unique<SessionPicker>(style, library, settings, [self = Safe(this)](File file) {
+    auto panel = std::make_unique<SessionPicker>(style, library, settings, opened.session.source, [self = Safe(this)](File file) {
         if (self) self->open(file);
+    }, [self = Safe(this)](Session session, SessionAction action, int index) {
+        if (self) self->manageSession(std::move(session), action, index);
     });
     auto *content = panel.get();
     auto &bubble = juce::CallOutBox::launchAsynchronously(std::move(panel),
@@ -305,8 +307,8 @@ void Workbench::openLast() {
     }
     open(settings.lastSession);
 }
-void Workbench::open(const File &source) {
-    if (busy()) return;
+void Workbench::open(const File &source, bool refreshMusic) {
+    if (busy() || exporting.valid()) return;
     if (editor && editor->panel->dirty()) {
         editor->closeButtonPressed();
         return;
@@ -329,9 +331,9 @@ void Workbench::open(const File &source) {
     hideInactive = false;
     analysed = false;
     opened = {};
-    opening = std::async(std::launch::async, [this, session = std::move(session), s = settings]() mutable {
+    opening = std::async(std::launch::async, [this, session = std::move(session), s = settings, refreshMusic]() mutable {
         saves.flush();
-        return openCached(std::move(session), s, [this] { return stopping.load(); });
+        return openCached(std::move(session), s, [this] { return stopping.load(); }, refreshMusic);
     });
     message = displayMessage("Opening {0}…"_js, {source.getFileName()});
     refresh();
@@ -381,11 +383,10 @@ void Workbench::timerCallback() {
         auto &ss = opened.session;
         analysed = !opened.pending && !opened.data.empty() && ss.error.isEmpty();
         settings.lastSession = ss.source;
-        auto disk = stateFile(settings, ss);
         message = analysed ? "Opened cached analysis" : ss.error.isNotEmpty() ? ss.error : "Session ready";
         if (openNotice.isNotEmpty() && ss.error.isEmpty()) message = openNotice;
         openNotice.clear();
-        if (!disk.existsAsFile() && !saveState(disk, opened.state)) message = "Could not save session state";
+        if (opened.state.isObject() && !markSessionOpened(settings, ss, opened.state)) message = "Could not save session state";
         saveSettings();
         for (auto &item : library)
             if (item.source == ss.source) {
@@ -534,10 +535,10 @@ void Workbench::refresh() {
     if (settings.library == File{} || libraryName == "Library") picker.small = TRANS("Library");
     else if (libraryName == "Studio library") picker.small = TRANS("Studio library");
     else picker.small = libraryName;
-    picker.setButtonText(session ? opened.session.source.getFileName() : String("Choose a session"));
+    picker.setButtonText(session ? opened.session.title(true) : String("Choose a session"));
     picker.repaint();
-    picker.setEnabled(idle);
-    libraryButton.setEnabled(idle);
+    picker.setEnabled(idle && !exporting.valid());
+    libraryButton.setEnabled(idle && !exporting.valid());
     analyze.setEnabled(idle && session && opened.session.error.isEmpty() && (opened.pending || review));
     if (review || !analyze.isEnabled()) {
         analyze.pulse = 0;
@@ -625,7 +626,7 @@ void Workbench::refresh() {
             cardSecond.setTooltip(settings.lastSession.getFullPathName());
         } else {
             auto &ss = opened.session;
-            title = ss.source.getFileName();
+            title = ss.title(true);
             description = ss.error.isNotEmpty() ? ss.error
                           : opened.pending      ? String(ss.tracks.size()) + " tracks · "_js + String(opened.pending) +
                                                  " to analyze · estimated "_js + timeLabel(opened.estimatedSeconds)

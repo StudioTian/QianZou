@@ -146,7 +146,7 @@ Spool describe(const std::shared_ptr<File> &file) {
             if (v.size() == 4) p.clips.push_back({v[0], v[1], v[2], v[3]});
     return p;
 }
-Spool writeSpool(const std::shared_ptr<File> &file, const StemAudio &stem, const Cancel &cancel) {
+Spool writeSpool(const std::shared_ptr<File> &file, const StemAudio &stem, const Cancel &cancel, const String &sessionId) {
     require(!stem.after.empty() && !stem.after.front().empty(), "Empty mixer stem");
     size_t length = stem.after.front().size(), stored = 0;
     for (auto &channel : stem.after) {
@@ -192,6 +192,7 @@ Spool writeSpool(const std::shared_ptr<File> &file, const StemAudio &stem, const
     for (auto &c : stem.clips)
         clips.add(juce::Array<var>{c.start, c.end, c.fadeIn, c.fadeOut});
     put(m, "clips", clips);
+    put(m, "sessionId", sessionId);
     if (!saveJson(file->withFileExtension("json"), m)) {
         file->deleteFile();
         file->withFileExtension("json").deleteFile();
@@ -1086,7 +1087,7 @@ std::shared_ptr<const HunYinQiSection> prepareSection(const Session &s, const Re
                         delete file;
                     });
                 }
-                spools[stem.id] = std::make_shared<Spool>(writeSpool(f, stem, cancel));
+                spools[stem.id] = std::make_shared<Spool>(writeSpool(f, stem, cancel, fileId(s.source)));
                 auto bytes = f->getSize();
                 auto previous = written.fetch_add(bytes);
                 if (previous / evictionStep != (previous + bytes) / evictionStep) trimCache(dir, cap);

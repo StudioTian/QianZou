@@ -1,4 +1,5 @@
 #include "Core.h"
+#include "SessionLibrary.h"
 #include "Platform.h"
 #include <filesystem>
 #include <set>
@@ -254,6 +255,16 @@ File extractionRoot(const File &source, const Settings &s) {
                  String(source.getLastModificationTime().toMilliseconds());
     return s.cache.getChildFile("extract").getChildFile(juce::SHA256(stamp.toUTF8()).toHexString());
 }
+void rememberMeasurements(const Session &session, const Settings &settings) {
+    auto file = sessionCache(settings, session).getChildFile("members.json");
+    auto prior = juce::JSON::parse(file);
+    auto members = copyObject(prior);
+    for (auto &name : session.tracks)
+        put(members, fileId(session.trackRoot.getChildFile(name)), "analysis");
+    if (session.archive) put(members, session.trackRoot.getFileName(), "extract");
+    if (!prior.isObject() || prior.getDynamicObject()->getProperties().size() != members.getDynamicObject()->getProperties().size())
+        saveJson(file, members);
+}
 Session archiveSession(const File &file, const Settings &s) {
     Session session{file, true};
     session.trackRoot = extractionRoot(file, s);
@@ -286,10 +297,24 @@ void visit(const File &dir, int depth, const Settings &s, const Cancel &cancel, 
     }
 }
 } // namespace
+File extractionFolder(const File &source, const Settings &s) { return extractionRoot(source, s); }
 std::vector<Session> scanLibrary(const File &root, const Settings &s, const Cancel &cancel) {
     std::vector<Session> result;
     if (root.isDirectory()) visit(root, 0, s, cancel, result);
     std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) { return a.source < b.source; });
+    std::map<juce::int64, std::vector<Session *>> sizes;
+    for (auto &session : result)
+        if (session.archive && session.error.isEmpty()) sizes[session.source.getSize()].push_back(&session);
+    for (auto &[size, candidates] : sizes) {
+        if (candidates.size() < 2) continue;
+        std::map<String, String> originals;
+        for (auto *session : candidates) {
+            if (cancel && cancel()) break;
+            auto hash = juce::SHA256(session->source).toHexString();
+            auto [it, first] = originals.emplace(hash, session->source.getFileName());
+            if (!first) session->copyOf = it->second;
+        }
+    }
     return result;
 }
 juce::Result prepare(Session &session, const Settings &settings, const Cancel &cancel, StringArray *pendingExtraction,
@@ -378,6 +403,7 @@ juce::Result prepare(Session &session, const Settings &settings, const Cancel &c
     session.tracks.sortNatural();
     if (session.tracks.isEmpty()) return Result::fail("Session contains no supported audio");
     if (pendingExtraction) return Result::ok();
+    rememberMeasurements(session, settings);
     juce::AudioFormatManager formats;
     formats.registerBasicFormats();
     for (auto name : session.tracks) {

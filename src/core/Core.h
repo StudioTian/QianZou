@@ -61,8 +61,11 @@ struct Session {
     std::map<String, String> unreadable;
     File trackRoot;
     var musicalAnalysis;
+    String alias, alternative, decisionId, copyOf;
+    String title(bool includeExtension = false) const;
 };
 std::vector<Session> scanLibrary(const File &, const Settings &, const Cancel &cancel = {});
+File extractionFolder(const File &, const Settings &);
 // With pendingExtraction, only list files and report missing archive members. Audio is opened during Analyze.
 juce::Result prepare(Session &, const Settings &, const Cancel &cancel = {}, StringArray *pendingExtraction = nullptr,
                      const ItemProgress &extracted = {});

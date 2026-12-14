@@ -145,9 +145,7 @@ File HunYinQiPanel::exportsFolder() const {
             return {};
         base = File(path);
     }
-    auto name =
-        ctx.session.archive ? ctx.session.source.getFileNameWithoutExtension() : ctx.session.source.getFileName();
-    return base.getChildFile(safeName(name)).getChildFile("Exports");
+    return base.getChildFile(renderTitle(ctx.session)).getChildFile("Exports");
 }
 void HunYinQiPanel::chooseExport(bool all, String f) {
     if (summing.valid() || writing.valid() || !pendingAudio.empty() || !section)
@@ -231,8 +229,7 @@ void HunYinQiPanel::writeExport(OverDecision choice) {
         return;
     }
     auto dir = exportsFolder();
-    auto title = (ctx.session.archive ? ctx.session.source.getFileNameWithoutExtension()
-                                      : ctx.session.source.getFileName()) +
+    auto title = renderTitle(ctx.session) +
                  (whole ? " - whole song" : " - section " + timeLabel(desk.stretch.start).replace(":", "-"));
     writing =
         background([jobs = jobs, a = std::move(pendingAudio), dir, title, f = format, b = exportBits,

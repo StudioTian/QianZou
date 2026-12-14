@@ -1,5 +1,6 @@
 #include "RenderMedia.h"
 #include "Locale.h"
+#include "SessionLibrary.h"
 #include <numbers>
 #include <numeric>
 namespace qianzou {
@@ -306,7 +307,7 @@ RefTiming referenceTiming(const Session &s, const Review &r, const Settings &pre
             if (stamp.isNotEmpty()) return {double(*origin - (long double)stamp.getLargeIntValue() / reader->sampleRate), 0, 0, true};
         }
     }
-    auto cache = prefs.cache.getChildFile("reference")
+    auto cache = prefs.cache.getChildFile("reference").getChildFile(fileId(s.source))
                      .getChildFile(juce::SHA256(key.toRawUTF8(), key.getNumBytesAsUTF8()).toHexString() + ".json");
     auto old = juce::JSON::parse(cache);
     if (old.hasProperty("offset"))
@@ -359,19 +360,21 @@ int cuHunRowBreak(const std::vector<HunYinQiChannel> &channels) {
     return best;
 }
 File renderedFolder(const Session &s, const var &state) {
+    auto belongs = [&](const File &folder) {
+        auto report = juce::JSON::parse(folder.getChildFile("Report/report.json"));
+        auto alternative = report.getProperty("alternative", "Original").toString();
+        return report["sessionId"].toString() == fileId(s.source) &&
+               alternative == (s.alternative.isEmpty() ? String("Original") : s.alternative);
+    };
     auto last = state["lastRenderFolder"].toString();
     if (File::isAbsolutePath(last)) {
         auto folder = File(last);
-        if (juce::JSON::parse(folder.getChildFile("Report/report.json"))["sessionId"].toString() == fileId(s.source))
-            return folder;
+        if (belongs(folder)) return folder;
     }
     String dest = state["sessionOptions"]["render"]["destination"].toString();
     if (!File::isAbsolutePath(dest))
         return {};
-    auto root = File(dest).getChildFile(
-        safeName(s.source.isDirectory() ? s.source.getFileName() : s.source.getFileNameWithoutExtension()));
-    return juce::JSON::parse(root.getChildFile("Report/report.json"))["sessionId"].toString() == fileId(s.source)
-               ? root
-               : File{};
+    auto root = File(dest).getChildFile(renderTitle(s));
+    return belongs(root) ? root : File{};
 }
 } // namespace qianzou

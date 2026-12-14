@@ -6,6 +6,7 @@
 #include "RenderMedia.h"
 #include "HunYinQi.h"
 #include "RenderJobs.h"
+#include "SessionLibrary.h"
 #include <bit>
 #include <set>
 #include <stdexcept>
@@ -720,9 +721,11 @@ void writeWaveHeader(juce::OutputStream &out, const juce::MemoryOutputStream &ch
     out.write("data", 4);
     out.writeInt(large ? -1 : (int)bytes);
 }
-RenderResult renderSession(const Session &s, const Review &input, const Settings &settings,
+RenderResult renderSession(const Session &session, const Review &input, const Settings &settings,
                            const RenderOptions &requested, std::function<void(double)> progress,
                            const Cancel &cancel) {
+    auto s = session;
+    if (s.decisionId.isEmpty()) sessionEntry(settings, s).bind(s);
     auto colourFor=[&](const String& f){
         auto it=settings.familyColours.find(f);
         return it==settings.familyColours.end()?familyColour(f):it->second;
@@ -746,8 +749,7 @@ RenderResult renderSession(const Session &s, const Review &input, const Settings
           "Invalid destination or bit depth");
     check(o.rate == 0 || o.rate == 44100 || o.rate == 48000 || o.rate == 88200 || o.rate == 96000,
           "Unsupported output rate");
-    String title =
-        safeName(s.source.isDirectory() ? s.source.getFileName() : s.source.getFileNameWithoutExtension());
+    String title = renderTitle(s);
     RenderResult result{o.destination.getChildFile(title)};
     auto root = result.folder;
     check(root != s.trackRoot && !root.isAChildOf(s.trackRoot) && !s.trackRoot.isAChildOf(root),
@@ -760,7 +762,9 @@ RenderResult renderSession(const Session &s, const Review &input, const Settings
     auto report = inside(root, "Report/report.json");
     auto previous = juce::JSON::parse(report);
     String sessionId = fileId(s.source);
-    check(!report.exists() || previous["sessionId"].toString() == sessionId,
+    auto alternative = s.alternative.isEmpty() ? String("Original") : s.alternative;
+    check(!report.exists() || (previous["sessionId"].toString() == sessionId &&
+                               previous.getProperty("alternative", "Original").toString() == alternative),
           "Destination belongs to another session");
     if (!report.exists())
         for (auto name : {"Report/report.html", "Report/plan.yaml"})
@@ -1301,6 +1305,8 @@ RenderResult renderSession(const Session &s, const Review &input, const Settings
     put(meta, "key", review.music["key"]);
     put(meta, "signalPath", var(path));
     put(meta, "sessionId", sessionId);
+    put(meta, "alternative", alternative);
+    put(meta, "session", title);
     put(meta, "outputs", rows);
     put(meta, "rate", rate);
     put(meta, "bits", o.bits);

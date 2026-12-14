@@ -409,8 +409,7 @@ void nameOutputs(Review &review, const Session &session, const var &state) {
                                         {"version", t.classification.version},
                                         {"family", family},
                                         {"original", basename(t.name)},
-                                        {"session", session.archive ? session.source.getFileNameWithoutExtension()
-                                                                    : session.source.getFileName()},
+                                        {"session", session.title()},
                                         {"template", slotIndex.count(t.name) ? slots[slotIndex[t.name]] : clean}};
         String result;
         for (int i = 0; i < format.length(); ++i) {

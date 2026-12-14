@@ -1,4 +1,5 @@
 #include "Music.h"
+#include "SessionLibrary.h"
 #include "RenderMedia.h"
 #include <complex>
 #include <numbers>
@@ -516,8 +517,14 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
         for (auto stage : {vocals, relations, alignment}) report(stage, 1, 1, "Cached");
         return finish();
     }
-    auto file = prefs.cache.getChildFile("music").getChildFile(key + ".json");
+    auto dir = sessionCache(prefs, s);
+    auto file = dir.getChildFile("music").getChildFile(key + ".json");
     auto analysis = juce::JSON::parse(file);
+    if (!analysis.isObject()) {
+        auto legacy = prefs.cache.getChildFile("music").getChildFile(key + ".json");
+        analysis = juce::JSON::parse(legacy);
+        if (analysis.hasProperty("detected")) saveJson(file, analysis);
+    }
     if (cacheOnly && !analysis.hasProperty("detected")) return false;
     auto docs = readDocuments(s);
     auto json = juce::JSON::toString(docs, true);
@@ -695,6 +702,10 @@ bool analyseMusic(Session &s, Review &r, const Settings &prefs, const var &state
     put(analysis, "documents", docs);
     put(analysis, "documentId", documentId);
     s.musicalAnalysis = analysis;
+    auto info = object();
+    put(info, "measured", analysis["detected"]["bpm"]);
+    put(info, "bpm", musicalDecisions(analysis, {})["bpm"]);
+    saveJson(dir.getChildFile("tempo.json"), info);
     return finish();
 }
 } // namespace qianzou

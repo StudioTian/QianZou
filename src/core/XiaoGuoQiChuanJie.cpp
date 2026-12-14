@@ -221,6 +221,7 @@ void resolveChains(var &state, const Settings &s) {
     auto list = object();
     for (auto n : xiaoGuoQiChuanJieNames(s))
         put(list, n, readXiaoGuoQiChuanJie(s, n));
+    overlayProperties(list, state["portableChains"]);
     put(state, "xiaoGuoQiChuanJieLibrary", list);
 }
 double xiaoGuoQiChuanJieTailSeconds(const var &chain) {

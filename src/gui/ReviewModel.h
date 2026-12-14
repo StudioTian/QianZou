@@ -1,6 +1,7 @@
 #pragma once
 #include "core/Music.h"
 #include "core/Core.h"
+#include "core/SessionLibrary.h"
 #include "core/Locale.h"
 #include "core/Yamnet.h"
 #include <deque>
@@ -329,8 +330,15 @@ struct OpenedSession {
     Review result;
     int pending = 0, estimatedSeconds = 0;
 };
-inline OpenedSession openCached(Session session, const Settings &s, const Cancel &cancel = {}) {
+inline OpenedSession openCached(Session session, const Settings &s, const Cancel &cancel = {}, bool refreshMusic = false) {
     OpenedSession out;
+    auto entry = sessionEntry(s, session);
+    if (!entry.valid) {
+        out.session = std::move(session);
+        out.session.error = TRANS("Invalid QianZou session file.");
+        return out;
+    }
+    entry.bind(session);
     out.state = readState(s, session);
     StringArray pendingExtraction;
     auto prepared = prepare(session, s, cancel, &pendingExtraction);
@@ -364,7 +372,7 @@ inline OpenedSession openCached(Session session, const Settings &s, const Cancel
     if (!out.pending && prepared.wasOk() && !out.data.empty()) {
         try {
             auto result = review(session, out.data, s.aliases, out.state);
-            if (analyseMusic(session, result, s, out.state, cancel, true))
+            if (analyseMusic(session, result, s, out.state, cancel, !refreshMusic))
                 out.result = std::move(result);
             else
                 out.pending = (int)out.data.size();
