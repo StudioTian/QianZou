@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
+#include <vector>
 
 namespace qianzou {
 struct Limits {
@@ -32,6 +34,29 @@ struct StressTiming {
     bool within(double wall, double cpu, double limit, double wallBackstop) const {
         return wall <= limit || (sharedRunner && cpu <= limit && wall <= wallBackstop);
     }
+};
+
+struct ControlSummary {
+    struct Sample { double ms, gatedRatio; };
+    double medianMs = 0, p99Ms = 0, maxMs = 0;
+    size_t heavyBlocks = 0, heavyWithSlowControl = 0;
+
+    explicit ControlSummary(std::vector<Sample> samples) {
+        const auto n = samples.size();
+        if (!n) return;
+        std::sort(samples.begin(), samples.end(), [](auto a, auto b) { return a.ms < b.ms; });
+        medianMs = (samples[(n - 1) / 2].ms + samples[n / 2].ms) / 2;
+        p99Ms = samples[n - n / 100 - 1].ms; // Nearest rank.
+        maxMs = samples.back().ms;
+        for (const auto &sample : samples) {
+            if (sample.gatedRatio <= .5) continue;
+            ++heavyBlocks;
+            if (ratio(sample.ms) > 2.) ++heavyWithSlowControl;
+        }
+    }
+
+    // A coarse thread clock can report zero for most control intervals.
+    double ratio(double ms) const { return medianMs > 0 ? ms / medianMs : std::numeric_limits<double>::quiet_NaN(); }
 };
 
 struct CallbackTiming {

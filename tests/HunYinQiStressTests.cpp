@@ -6,10 +6,12 @@
 #include "gui/HunYinQiPanel.h"
 #include "../tools/SnapshotSession.h"
 #include "../tools/StressTiming.h"
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <new>
 #include <sstream>
+#include <vector>
 #if JUCE_MAC || JUCE_LINUX
 #include <sys/mman.h>
 #endif
@@ -1331,6 +1333,19 @@ int mixerStressChecks(const File &root, String only) {
         CallbackTiming coarse;
         for (int i = 0; i < 32; ++i) coarse.record({i == 0 ? 13. : 1., i % 16 == 0 ? 15.625 : 0., 10.}, 15.625);
         require(failures(coarse, true).isEmpty(), "one Windows accounting tick was charged to a single callback");
+    });
+    run("callback control summary", [] {
+        std::vector<ControlSummary::Sample> samples{{12., .51}, {9., .5}, {6., 1.}};
+        samples.insert(samples.end(), 47, {4., 0.});
+        samples.insert(samples.end(), 50, {2., 0.});
+        const ControlSummary summary(samples);
+        require(summary.medianMs == 3. && summary.ratio(summary.p99Ms) == 3. && summary.ratio(summary.maxMs) == 4.,
+                "control median or nearest-rank p99 changed");
+        require(summary.heavyBlocks == 2 && summary.heavyWithSlowControl == 1,
+                "control correlation must count paired samples strictly above both thresholds");
+        const ControlSummary coarse({{0., 1.}, {0., 1.}, {15.625, 1.}});
+        require(coarse.medianMs == 0. && std::isnan(coarse.ratio(coarse.maxMs)),
+                "a zero thread-clock median cannot normalize control durations");
     });
     run("effect tail storage", [&] {
         auto chain = xiaoGuoQiChuanJieDefaults();
